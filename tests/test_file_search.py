@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import logging
+import re
 import sys
 import tempfile
 import types
@@ -412,6 +413,185 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("输出超限", result)
         self.assertIn("保持原终点", result)
         self.assertNotIn("end_line=1000", result)
+
+
+class ReadRangeValidationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "Code.cs").write_text(
+            "".join(f"line {number}\n" for number in range(1, 101)), encoding="utf-8"
+        )
+        (self.root / "Recipe.cs").write_text(
+            "".join(f"int r{number};\n" for number in range(1, 1091)) + "}\n",
+            encoding="utf-8",
+        )
+        (self.root / "Card.cs").write_text(
+            "".join(f"c{number}\n" for number in range(1, 3001)), encoding="utf-8"
+        )
+        (self.root / "FactionBranch.cs").write_text(
+            "".join(f"f{number}\n" for number in range(1, 1000)), encoding="utf-8"
+        )
+        (self.root / "one.cs").write_text("only\n", encoding="utf-8")
+        (self.root / "empty.cs").write_text("", encoding="utf-8")
+        self.tool = main.SelfReadTool(plugin_ref=Plugin(self.root))
+
+    async def read(self, path="Code.cs", **kwargs):
+        kwargs.setdefault("path", path)
+        return await self.tool.call(None, source="test", **kwargs)
+
+    @staticmethod
+    def numbered_lines(text):
+        return re.findall(r"(?m)^\s*\d+:.*$", text)
+
+    async def test_three_online_invalid_ranges_return_errors_not_content(self):
+        r1 = await self.read("Recipe.cs", start_line=5335, end_line=5355)
+        self.assertEqual(self.numbered_lines(r1), [])
+        self.assertNotIn("1091: }", r1)
+        self.assertIn("1091", r1)
+        self.assertIn("超出", r1)
+
+        r2 = await self.read("Card.cs", start_line=2351, end_line=362)
+        self.assertEqual(self.numbered_lines(r2), [])
+        self.assertIn("3000", r2)
+        self.assertIn("end_line", r2)
+
+        r3 = await self.read("FactionBranch.cs", start_line=845, end_line=840)
+        self.assertEqual(self.numbered_lines(r3), [])
+        self.assertIn("end_line", r3)
+
+    async def test_empty_single_same_bounds_and_last_line(self):
+        empty = await self.read("empty.cs")
+        self.assertIn("空文件", empty)
+        self.assertIn("共 0 行", empty)
+        self.assertNotIn("1-0", empty)
+        self.assertNotIn("error", empty)
+
+        empty_neg = await self.read("empty.cs", start_line=1, end_line=-1)
+        self.assertIn("空文件", empty_neg)
+        self.assertNotIn("end_line", empty_neg)
+
+        one = await self.read("one.cs", start_line=1, end_line=1)
+        self.assertEqual(one, "[test] one.cs\n1: only\n")
+        one_neg = await self.read("one.cs", end_line=-1)
+        self.assertEqual(one_neg, "[test] one.cs\n1: only\n")
+
+        same = await self.read(start_line=10, end_line=10)
+        self.assertEqual(same, "[test] Code.cs\n10: line 10\n")
+        last = await self.read(start_line=100, end_line=-1)
+        self.assertEqual(last, "[test] Code.cs\n100: line 100\n")
+        tail = await self.read(start_line=95, end_line=-1)
+        self.assertIn("95: line 95\n", tail)
+        self.assertIn("100: line 100\n", tail)
+        self.assertNotIn("续读", tail)
+
+    async def test_negative_end_below_one_and_zero_or_bad_types_rejected(self):
+        below = await self.read(start_line=5, end_line=-120)
+        self.assertEqual(self.numbered_lines(below), [])
+        self.assertIn("end_line", below)
+
+        for bad_start in (0, -2, "10", "", True, 1.5):
+            with self.subTest(start_line=bad_start):
+                result = await self.read(start_line=bad_start, end_line=5)
+                self.assertEqual(self.numbered_lines(result), [])
+
+        for bad_end in (0, "abc", "", True, -500):
+            with self.subTest(end_line=bad_end):
+                result = await self.read(start_line=1, end_line=bad_end)
+                self.assertEqual(self.numbered_lines(result), [])
+                self.assertIn("end_line", result)
+
+        omitted_start = await self.read(end_line=-1)
+        self.assertEqual(len(self.numbered_lines(omitted_start)), 100)
+
+    async def test_cross_eof_returns_intersection_with_note_and_no_continuation(self):
+        result = await self.read("one.cs", start_line=1, end_line=50)
+        self.assertIn("1: only\n", result)
+        self.assertIn("已到文件末尾", result)
+        self.assertIn("共 1 行", result)
+        self.assertNotIn("续读", result)
+
+        tail = await self.read(start_line=95, end_line=500)
+        self.assertEqual(len(self.numbered_lines(tail)), 6)
+        self.assertIn("100: line 100\n", tail)
+        self.assertIn("已到文件末尾", tail)
+        self.assertNotIn("续读", tail)
+
+    async def test_budget_too_small_for_first_line_is_explicit(self):
+        result = await self.read(start_line=1, end_line=5, max_chars=5)
+        self.assertEqual(self.numbered_lines(result), [])
+        self.assertIn("预算不足", result)
+        self.assertNotIn("start_line=2&", result)
+
+    async def test_path_files_mutex_and_non_empty_bounds(self):
+        both = await self.tool.call(
+            None,
+            source="test",
+            path="Code.cs",
+            files=[{"path": "Code.cs"}],
+        )
+        self.assertTrue(both.startswith("error:"))
+        self.assertEqual(self.numbered_lines(both), [])
+
+        for bad_files in ([], 0, "x.cs", [{"path": "Code.cs"}] * 9):
+            with self.subTest(files=bad_files):
+                result = await self.tool.call(None, source="test", files=bad_files)
+                self.assertTrue(result.startswith("error:"), result)
+
+        empty_with_path = await self.tool.call(
+            None, source="test", path="Code.cs", files=[]
+        )
+        self.assertTrue(empty_with_path.startswith("error:"))
+
+        for count in (1, 8):
+            ok = await self.tool.call(
+                None,
+                source="test",
+                files=[{"path": "Code.cs", "start_line": 1, "end_line": 1}] * count,
+            )
+            self.assertEqual(len(self.numbered_lines(ok)), count)
+            self.assertNotIn("error:", ok)
+
+    async def test_batch_isolates_errors_and_reports_failed_indices_and_paths(self):
+        result = await self.tool.call(
+            None,
+            source="test",
+            files=[
+                {"path": "Code.cs", "start_line": 2, "end_line": 3},
+                {"path": "Code.cs", "start_line": 500, "end_line": 600},
+                {"path": "Code.cs", "start_line": 9, "end_line": 5},
+                {"path": "missing.cs"},
+                {"path": "Code.cs", "start_line": "abc", "end_line": 5},
+                {},
+                {"path": "Code.cs", "start_line": 10, "end_line": 20, "max_chars": 25},
+            ],
+        )
+        self.assertIn("[1/7] Code.cs\n2: line 2\n3: line 3", result)
+        for idx in range(2, 7):
+            self.assertIn(f"[{idx}/7]", result)
+            self.assertIn(f"#{idx} ", result)
+        self.assertIn("部分项未返回", result)
+        self.assertIn("missing.cs", result)
+        self.assertIn("10: line 10\n", result)
+        self.assertIn("Partial", result)
+        self.assertNotIn(str(self.root), result)
+
+    async def test_oserror_message_does_not_leak_root_directory(self):
+        real_open = open
+        target = str(self.root / "Code.cs")
+
+        def fake_open(file, *args, **kwargs):
+            if str(file) == target:
+                raise OSError(13, "Permission denied", target)
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=fake_open):
+            result = await self.read("Code.cs", start_line=1, end_line=3)
+        self.assertIn("读取失败", result)
+        self.assertIn("Permission denied", result)
+        self.assertNotIn(target, result)
+        self.assertNotIn(str(self.root), result)
 
 
 class SymbolToolBudgetTests(unittest.IsolatedAsyncioTestCase):

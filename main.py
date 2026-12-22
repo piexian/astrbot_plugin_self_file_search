@@ -218,6 +218,13 @@ def _err(msg: str) -> str:
     return f"error: {msg}"
 
 
+def _strict_int(value: Any, name: str) -> int:
+    """只接受非布尔的整数，其余抛 ValueError。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须是整数")
+    return value
+
+
 def _line_text(abs_path: str, line1: int) -> str:
     """取文件第 line1 行（1 起）的文本；失败返回空串。"""
     try:
@@ -1364,6 +1371,14 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         return out
 
 
+class _ReadItem(NamedTuple):
+    rel: str
+    head: str
+    body: str
+    more: bool
+    error: bool = False
+
+
 @dataclass
 class SelfReadTool(FunctionTool[AstrAgentContext]):
     name: str = "self_read"
@@ -1371,9 +1386,13 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
         "Read existing source-relative files with numbered lines and an output "
         "budget. Get paths and line numbers from self_glob/search/symbols. Set "
         "start_line/end_line to the needed snippet; bounds are inclusive and a "
-        "negative end_line counts from the end (-1 = last line). Completed explicit "
-        "ranges return only the path and content; only truncation adds a range "
-        "continuation hint. Use files to batch up to 8 files with a shared budget."
+        "negative end_line counts from the end (-1 = last line). Explicit start_line "
+        "must be a positive integer and end_line cannot be 0 or below start_line; "
+        "out-of-range starts and invalid ranges return an error with total line count "
+        "instead of substitute lines. Give either path or non-empty files (up to 8 "
+        "items), never both. Completed explicit ranges return only the path and "
+        "content; only budget truncation or an end beyond EOF adds a range note. "
+        "Use files to batch up to 8 files with a shared budget."
     )
     parameters: dict = Field(
         default_factory=lambda: {
@@ -1385,11 +1404,11 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 },
                 "path": {
                     "type": "string",
-                    "description": "Existing source-relative file path from self_glob or search; not a glob (single-file form)",
+                    "description": "Existing source-relative file path from self_glob or search; not a glob; mutually exclusive with files",
                 },
                 "files": {
                     "type": "array",
-                    "description": "Batch-read up to 8 files; mutually exclusive with path",
+                    "description": "Batch-read 1 to 8 files; non-empty array, mutually exclusive with path",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1399,19 +1418,20 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                             },
                             "start_line": {
                                 "type": "integer",
-                                "description": "1-based start line",
+                                "description": "Optional 1-based positive integer start line; default 1",
                             },
                             "end_line": {
                                 "type": "integer",
                                 "description": (
                                     "Inclusive end of the needed snippet; negative "
-                                    "counts from the end (-1 = last line). Completed "
+                                    "counts from the end (-1 = last line); must not be "
+                                    "0 or resolve below 1 or below start_line. Completed "
                                     "ranges have no continuation hint."
                                 ),
                             },
                             "max_chars": {
                                 "type": "integer",
-                                "description": "Max characters returned for this file",
+                                "description": "Positive integer max characters for this file's body",
                             },
                         },
                         "required": ["path"],
@@ -1419,19 +1439,21 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 },
                 "start_line": {
                     "type": "integer",
-                    "description": "Optional 1-based start line; default 1",
+                    "description": "Optional 1-based positive integer start line; default 1",
                 },
                 "end_line": {
                     "type": "integer",
                     "description": (
                         "Inclusive end of the needed snippet; negative counts from "
-                        "the end (-1 = last line). Set this to avoid reading the "
-                        "rest of the file; only truncation adds a continuation hint."
+                        "the end (-1 = last line); must not be 0 or resolve below 1 "
+                        "or below start_line. Set this to avoid reading the rest of "
+                        "the file; only budget truncation or an end beyond EOF adds "
+                        "a note."
                     ),
                 },
                 "max_chars": {
                     "type": "integer",
-                    "description": "Optional max characters returned; default 8000",
+                    "description": "Optional positive integer max characters returned; default 8000",
                 },
             },
             "required": ["source"],
@@ -1449,30 +1471,49 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
         src, root = picked
 
         files = kwargs.get("files")
-        if files:
+        has_path = str(kwargs.get("path", "") or "").strip() != ""
+        if files is not None and has_path:
+            return _err("path 与 files 互斥，请只传一种。")
+        if files is not None:
             if not isinstance(files, list) or not all(
                 isinstance(x, dict) for x in files
             ):
                 return _err("files 必须是对象数组，每项至少含 path。")
+            if not files:
+                return _err("files 不能为空数组，请至少提供 1 个文件或改用 path。")
             if len(files) > 8:
                 return _err("files 一次最多 8 个文件，分多次调用。")
-            default_chars = min(
-                int(kwargs.get("max_chars", 8000) or 8000),
-                int(cfg.get("max_read_chars", 32000) or 32000),
-            )
+            try:
+                top_chars = (
+                    _strict_int(kwargs["max_chars"], "max_chars")
+                    if kwargs.get("max_chars") is not None
+                    else 8000
+                )
+            except ValueError as exc:
+                return _err(str(exc))
+            cfg_chars = int(cfg.get("max_read_chars", 32000) or 32000)
+            budget_cap = min(top_chars, cfg_chars)
+            if budget_cap <= 0:
+                return _err("max_chars 必须是正整数。")
             blocks: list[str] = []
             truncated = False
+            failed: list[str] = []
             for idx, entry in enumerate(files, 1):
-                head, body, more = self._read_entry(root, entry, default_chars)
-                tag = "" if not more else "，未完可续读"
-                blocks.append(
-                    f"[{idx}/{len(files)}] {head}{tag}\n{body}"
-                    if body
-                    else f"[{idx}/{len(files)}] {head}"
-                )
-                if more:
+                item = self._read_entry(root, entry, budget_cap)
+                tag = "，未完可续读" if item.more else ""
+                block = f"[{idx}/{len(files)}] {item.head}{tag}"
+                if item.body:
+                    block += f"\n{item.body}"
+                blocks.append(block)
+                if item.error:
+                    failed.append(f"#{idx} {item.rel or '(缺少 path)'}")
+                elif item.more:
                     truncated = True
             text = f"[{src}] 批量读取 {len(files)} 个文件\n" + "\n".join(blocks)
+            if failed:
+                text += (
+                    "\n（部分项未返回：" + "、".join(failed) + "；其余成功项不受影响）"
+                )
             if truncated:
                 text += (
                     "\n（Partial：有文件未显示完整，按各文件提示的 start_line 续读）"
@@ -1483,90 +1524,159 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 "输出超限：调小各文件的 max_chars，或拆分 files 后分批读取。",
             )
 
-        rel = str(kwargs.get("path", "")).strip()
+        rel = str(kwargs.get("path", "") or "").strip()
         if not rel:
             return _err("请提供 path 或 files。")
-        head, body, _ = self._read_entry(
+        try:
+            top_chars = (
+                _strict_int(kwargs["max_chars"], "max_chars")
+                if kwargs.get("max_chars") is not None
+                else 8000
+            )
+        except ValueError as exc:
+            return _err(str(exc))
+        cfg_chars = int(cfg.get("max_read_chars", 32000) or 32000)
+        item = self._read_entry(
             root,
             {
                 "path": rel,
                 "start_line": kwargs.get("start_line"),
                 "end_line": kwargs.get("end_line"),
-                "max_chars": kwargs.get("max_chars"),
+                "max_chars": None,
             },
-            min(
-                int(kwargs.get("max_chars", 8000) or 8000),
-                int(cfg.get("max_read_chars", 32000) or 32000),
-            ),
+            min(top_chars, cfg_chars),
         )
-        text = f"{head}\n{body}" if body else head
+        text = f"{item.head}\n{item.body}" if item.body else item.head
         next_hint = (
             "输出超限：调小 max_chars，从正文末行行号重新读取；"
             "若指定了 end_line，保持原终点。"
         )
         return _limit(f"{_stamp(root)}[{src}] " + text, SEARCH_OUTPUT_CAP, next_hint)
 
-    def _read_entry(
-        self, root: str, entry: dict, default_chars: int
-    ) -> tuple[str, str, bool]:
-        """读单个条目，返回头信息、正文和请求区间是否被截断。"""
-        rel = str(entry.get("path", "")).strip()
+    def _read_entry(self, root: str, entry: dict, budget_cap: int) -> _ReadItem:
+        """读单个条目，区分正常、空文件、跨尾、起点越界、非法范围和预算截断。"""
+        rel = str(entry.get("path", "") or "").strip()
+        if not rel:
+            return _ReadItem(rel, "缺少文件路径 path", "", False, True)
         abs_path = _contain(root, rel)
         if abs_path is None:
-            return f"{rel}: 路径越界或非法", "", False
+            return _ReadItem(rel, f"{rel}: 路径越界或非法", "", False, True)
         if not os.path.isfile(abs_path):
-            return f"{rel}: 文件不存在", "", False
-        max_chars = min(
-            int(entry.get("max_chars", default_chars) or default_chars), default_chars
-        )
-        start = max(1, int(entry.get("start_line", 1) or 1))
+            return _ReadItem(rel, f"{rel}: 文件不存在", "", False, True)
+        try:
+            item_max = entry.get("max_chars")
+            max_chars = (
+                budget_cap if item_max is None else _strict_int(item_max, "max_chars")
+            )
+            max_chars = min(max_chars, budget_cap)
+            if max_chars <= 0 or budget_cap <= 0:
+                raise ValueError("max_chars 必须是正整数")
+            start_raw = entry.get("start_line")
+            start = 1 if start_raw is None else _strict_int(start_raw, "start_line")
+            if start < 1:
+                raise ValueError("start_line 必须是正整数")
+            raw_end = entry.get("end_line")
+            bounded = raw_end is not None
+            end_val = None
+            if bounded:
+                end_val = _strict_int(raw_end, "end_line")
+                if end_val == 0:
+                    raise ValueError("end_line 不能为 0（最后一行请用 -1）")
+        except ValueError as exc:
+            return _ReadItem(rel, f"{rel}: {exc}", "", False, True)
+
         try:
             with open(abs_path, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
         except OSError as exc:
-            return f"{rel}: 读取失败（{exc}）", "", False
+            reason = exc.strerror or type(exc).__name__
+            return _ReadItem(rel, f"{rel}: 读取失败（{reason}）", "", False, True)
+
         total = len(lines)
-        s = min(start, max(total, 1))
-        # end_line: 闭区间；负数从末尾倒数（-1 = 最后一行）
-        raw_end = entry.get("end_line")
-        bounded = raw_end not in (None, "")
+        if total == 0:
+            return _ReadItem(rel, f"{rel}（空文件，共 0 行）", "", False)
+        if start > total:
+            return _ReadItem(
+                rel,
+                f"{rel}: start_line 超出文件范围（共 {total} 行），请按实际行号重新定位",
+                "",
+                False,
+                True,
+            )
+
+        cross_eof = False
         if bounded:
-            try:
-                n = int(raw_end)
-            except (TypeError, ValueError):
-                n = total
-            stop = total + 1 + n if n < 0 else n
-            stop = min(max(stop, s), total)
+            stop = total + 1 + end_val if end_val < 0 else end_val
+            if stop < 1:
+                return _ReadItem(
+                    rel,
+                    f"{rel}: end_line 超出有效行范围（共 {total} 行）",
+                    "",
+                    False,
+                    True,
+                )
+            if stop < start:
+                return _ReadItem(
+                    rel,
+                    f"{rel}: end_line 小于 start_line（共 {total} 行）",
+                    "",
+                    False,
+                    True,
+                )
+            cross_eof = stop > total
+            stop = min(stop, total)
         else:
             stop = total
+
         out: list[str] = []
         used = 0
-        for i in range(s, stop + 1):
+        first_piece_len = 0
+        for i in range(start, stop + 1):
             piece = f"{i}: {lines[i - 1].rstrip()[:MAX_LINE_CHARS]}\n"
-            if used + len(piece) > max_chars and out:
+            if i == start:
+                first_piece_len = len(piece)
+            if used + len(piece) > max_chars:
                 break
             out.append(piece)
             used += len(piece)
-        end = s + len(out) - 1
+
+        if not out:
+            return _ReadItem(
+                rel,
+                f"{rel}: max_chars 预算不足，无法完整显示第 {start} 行"
+                f"（至少需 {first_piece_len} 字符，请调大 max_chars 后重试）",
+                "",
+                False,
+                True,
+            )
+
+        end = start + len(out) - 1
         body = "".join(out)
-        head = rel if bounded else f"{rel}（共 {total} 行，显示 {s}-{end} 行）"
         if end >= stop:
-            return head, body, False
+            if cross_eof:
+                head = f"{rel}（已到文件末尾，共 {total} 行）"
+            else:
+                head = (
+                    rel if bounded else f"{rel}（共 {total} 行，显示 {start}-{end} 行）"
+                )
+            return _ReadItem(rel, head, body, False)
+
         nxt = end + 1
         if bounded:
             body += f"\n（请求区间未显示完整，续读：start_line={nxt}&end_line={stop}）"
-            return head, body, True
+            return _ReadItem(rel, rel, body, True)
         left_lines = stop - end
         left_chars = sum(len(x) for x in lines[end:stop])
         pages = max(1, -(-left_chars // max(max_chars, 1)))
         page_end = min(stop, nxt + max(1, len(out)) - 1)
-        head += (
-            f"，还剩 {left_lines} 行未读（约 {left_chars} 字符，按当前 max_chars"
-            f" 估计还需 {pages} 次）；续读：start_line={nxt}（读到文件末尾则用"
+        head = (
+            f"{rel}（共 {total} 行，显示 {start}-{end} 行，还剩 {left_lines} 行未读"
+            f"（约 {left_chars} 字符，按当前 max_chars 估计还需 {pages} 次）；"
+            f"续读：start_line={nxt}（读到文件末尾则用"
             f" start_line={nxt}&end_line={stop}，只读下一页用"
             f" start_line={nxt}&end_line={page_end}）"
         )
-        return head, body, True
+        return _ReadItem(rel, head, body, True)
 
 
 @dataclass
