@@ -842,6 +842,226 @@ class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hit_positions(ok)), 2)
 
 
+class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.plugin = Plugin(self.root)
+        self.search = main.SelfSearchTool(plugin_ref=self.plugin)
+        self.read_tool = main.SelfReadTool(plugin_ref=self.plugin)
+
+    def write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    @staticmethod
+    def hit_positions(text):
+        return [
+            (rel, int(ln))
+            for rel, ln in re.findall(
+                r"(?m)^([^\s:]+):(\d+)(?:: | \[仅保留命中位置\])", text
+            )
+        ]
+
+    async def test_max_matches_cap_smaller_than_default_and_default_40(self):
+        self.write("many.cs", "needle\n" * 300)
+        for admin_cap, req_matches, expected_count in (
+            (5, None, 5),  # 管理员上限小于默认 40：默认 40 也被压到 5
+            (50, None, 40),  # 未指定时保留默认 40
+            (150, 180, 150),  # 管理员上限小于请求值和硬上限
+            (500, 300, 200),  # 管理员上限大于硬上限 200：仍按 200 封顶
+            (500, 20, 20),  # 请求小于管理员上限和硬上限
+        ):
+            with self.subTest(cap=admin_cap, req=req_matches):
+                self.plugin.config["max_matches_cap"] = admin_cap
+                kwargs = {} if req_matches is None else {"max_matches": req_matches}
+                result = await self.search.call(
+                    None, source="test", pattern="needle", **kwargs
+                )
+                self.assertEqual(len(self.hit_positions(result)), expected_count)
+
+        # FTS5 与降级路径同样按生效值分页
+        self.plugin.config["max_matches_cap"] = 5
+        plugin_with_idx = types.SimpleNamespace(
+            config=self.plugin.config,
+            kv_ready=False,
+            search_index_path=str(self.root / "idx"),
+        )
+        fts_tool = main.SelfSearchTool(plugin_ref=plugin_with_idx)
+        fts = await fts_tool.call(
+            None, source="test", pattern="needle", search_mode="fts5"
+        )
+        self.assertEqual(len(self.hit_positions(fts)), 5)
+
+        # FTS5 因 case_sensitive=true 降级 exact 也按生效上限分页
+        degraded = await fts_tool.call(
+            None,
+            source="test",
+            pattern="needle",
+            search_mode="fts5",
+            case_sensitive=True,
+        )
+        self.assertIn("[fts5 降级]", degraded)
+        self.assertEqual(len(self.hit_positions(degraded)), 5)
+        degraded2 = await fts_tool.call(
+            None,
+            source="test",
+            pattern="needle",
+            search_mode="fts5",
+            file_glob="*.cs",
+        )
+        self.assertEqual(len(self.hit_positions(degraded2)), 5)
+
+    async def test_batch_shared_budget_per_item_cap_and_unreturned_items(self):
+        for i in range(1, 5):
+            self.write(
+                f"b{i}.cs",
+                "".join(f"b{i} line {n}\n" for n in range(1, 101)),
+            )
+        # 8 个文件共享顶层 max_chars=600，而不是每个文件各拿 600
+        files = [{"path": f"b{(i % 4) + 1}.cs"} for i in range(8)]
+        result = await self.read_tool.call(
+            None, source="test", files=files, max_chars=600
+        )
+        self.assertIn("批量读取 8 个文件", result)
+        self.assertIn("未返回项", result)
+        self.assertIn("续读 start_line=", result)
+        self.assertIn("Partial", result)
+        self.assertLessEqual(len(result), main.SEARCH_OUTPUT_CAP)
+        # 第一项在共享预算内完整或部分显示，后续项不会被各自重发 600 字符顶穿共享预算
+        total_body_lines = re.findall(r"(?m)^\d+: ", result)
+        self.assertLess(len(total_body_lines), 100)
+
+        # 单项 max_chars 小于剩余共享预算时生效；超过剩余共享预算时受剩余预算约束
+        one_item_cap = await self.read_tool.call(
+            None,
+            source="test",
+            files=[
+                {"path": "b1.cs", "max_chars": 40},
+                {"path": "b2.cs"},
+            ],
+            max_chars=400,
+        )
+        self.assertIn("1: b1 line 1", one_item_cap)
+        self.assertIn("b1.cs", one_item_cap)
+        self.assertIn("b2.cs", one_item_cap)
+
+    async def test_batch_1_8_9_and_version_stamp(self):
+        self.write("a.cs", "x\n")
+        for count, ok in ((1, True), (8, True), (9, False)):
+            files = [{"path": "a.cs"} for _ in range(count)]
+            result = await self.read_tool.call(None, source="test", files=files)
+            self.assertEqual(not result.startswith("error:"), ok)
+
+        plain = await self.read_tool.call(None, source="test", files=[{"path": "a.cs"}])
+        self.assertIn("[test] 批量读取 1 个文件", plain)
+
+        self.write("version.json", '{"versionText": "v23350"}')
+        stamped = await self.read_tool.call(
+            None, source="test", files=[{"path": "a.cs"}]
+        )
+        self.assertTrue(
+            stamped.startswith("[v23350] [test] 批量读取 1 个文件"), stamped
+        )
+        single_stamped = await self.read_tool.call(None, source="test", path="a.cs")
+        self.assertTrue(single_stamped.startswith("[v23350] [test] a.cs"))
+
+    async def test_tiny_budget_batch_keeps_footer_within_global_cap(self):
+        long_lines = "".join("行内容" * 100 + f" {i}\n" for i in range(1, 30))
+        for i in range(8):
+            self.write(f"t{i}.cs", long_lines)
+        self.write("version.json", '{"versionText": "v-long-stamp-测试"}')
+        with patch.object(main, "SEARCH_OUTPUT_CAP", 700):
+            result = await self.read_tool.call(
+                None,
+                source="test",
+                files=[{"path": f"t{i}.cs"} for i in range(8)],
+                max_chars=5000,
+            )
+            self.assertLessEqual(len(result), 700)
+            self.assertIn("Partial", result)
+            self.assertIn("start_line", result)
+
+    async def test_long_json_hit_after_char_300_keeps_hit_context_and_marks_cut(self):
+        prefix = "a" * 350
+        suffix = "b" * 200
+        line = f'{{"key": "{prefix}", "targetSymbol": "{suffix}"}}'
+        self.write("long.json", line + "\n")
+        for mode in ("exact", "fts5"):
+            with self.subTest(mode=mode):
+                p = (
+                    types.SimpleNamespace(
+                        config=self.plugin.config,
+                        kv_ready=False,
+                        search_index_path=str(self.root / "idx_long"),
+                    )
+                    if mode == "fts5"
+                    else self.plugin
+                )
+                tool = main.SelfSearchTool(plugin_ref=p)
+                result = await tool.call(
+                    None,
+                    source="test",
+                    pattern="targetSymbol",
+                    search_mode=mode,
+                )
+                self.assertIn("targetSymbol", result)
+                self.assertIn("行内截断", result)
+                self.assertIn("…", result)
+
+    async def test_read_long_line_and_utf8_mark_inline_truncation(self):
+        raw = "中文字符" * 100  # 400 个字符，UTF-8 多字节
+        self.write("cn.txt", raw + "\nsecond\n")
+        result = await self.read_tool.call(
+            None, source="test", path="cn.txt", start_line=1, end_line=2
+        )
+        self.assertIn("行内截断", result)
+        self.assertIn("400", result)
+        self.assertIn("2: second", result)
+        line1 = next(ln for ln in result.splitlines() if ln.startswith("1: "))
+        self.assertTrue(line1.endswith(f"[行内截断：共 {len(raw)} 字符]"))
+        self.assertNotIn("续读", result)
+        self.assertEqual(len(line1), 3 + 300 + len(f"… [行内截断：共 {len(raw)} 字符]"))
+
+        short = await self.read_tool.call(
+            None, source="test", path="cn.txt", start_line=2, end_line=2
+        )
+        self.assertEqual(short, "[test] cn.txt\n2: second\n")
+        self.assertNotIn("行内截断", short)
+
+    async def test_limit_includes_hint_in_hard_cap_and_keeps_whole_lines(self):
+        text = "[test] f.cs\n" + "".join(f"{i}: abcdefghij\n" for i in range(1, 40))
+        capped = main._limit(text, 200, "输出超限：请缩小 max_chars 并保持原终点。")
+        self.assertLessEqual(len(capped), 200)
+        self.assertIn("输出超限", capped)
+        self.assertIn("保持原终点", capped)
+        body_lines = re.findall(r"(?m)^(\d+): abcdefghij$", capped)
+        self.assertTrue(body_lines)
+        # 完整行未半截：最后一行也带完整 abcdefghij
+        last_num = body_lines[-1]
+        self.assertIn(f"{last_num}: abcdefghij\n", capped)
+        tiny = main._limit(text, 50, "很长的提示" * 20)
+        self.assertLessEqual(len(tiny), 50)
+
+    async def test_lsp_location_preview_marks_long_lines(self):
+        long_line = "x" * 500
+        self.write("loc.cs", long_line + "\n")
+        abs_path = str(self.root / "loc.cs")
+        from astrbot_plugin_self_file_search import main as m
+
+        with patch.object(m, "uri_to_path", return_value=abs_path):
+            out = m._format_locations(
+                str(self.root),
+                [{"uri": "file:///fake/loc.cs", "range": {"start": {"line": 0}}}],
+                10,
+                str(self.root.resolve()),
+            )
+        self.assertIn("行内截断", out)
+        self.assertIn("500", out)
+
+
 class SymbolToolBudgetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

@@ -39,7 +39,7 @@ https://github.com/piexian/astrbot_plugin_self_file_search
 | 工具 | 功能 |
 |------|------|
 | `self_search` | 目录内 grep：`mode=content`（命中行，默认）/ `files`（命中文件）/ `count`（每文件计数）；支持正则、大小写、前后文、分页、排除模式；`file_glob` 支持文件名、相对路径和逗号分隔的多个模式；空结果区分无候选文件、无内容命中与扫描不完整；`search_mode=fts5` 使用插件数据目录的 SQLite 索引；分页统一先按条目（content 按命中行、files/count 按文件）应用 `offset`/`max_matches`，再合并所选命中的 `context_lines`（上下文、空行不占偏移配额），不生成文件末尾之后的空行；输出超预算时按完整区块截断、先缩上下文并保留真实 `next_offset`，重读失败保留命中并标记结果不全；`files` 按访问频率排序且只在首页记录访问以保持翻页稳定 |
-| `self_read` | 读取带行号的文件内容；显式指定合法 `start_line`/`end_line` 且未越尾时只返回文件路径和带行号正文；起点须为正整数，终点不能为 0 或小于起点，起点越界、反向区间等非法范围返回错误和实际总行数，不返回替代行；终点越过文件末尾时返回交集并注明已到末尾；空文件明确标注；只有请求区间因预算未显示完整时才提示区间内续读；`end_line` 为负数时从末尾倒数；`path` 与非空 `files` 互斥，`files` 为 1–8 项，单项错误不影响其余项并列出未返回项；未指定 `end_line` 时保留默认分页读取行为 |
+| `self_read` | 读取带行号的文件内容；显式指定合法 `start_line`/`end_line` 且未越尾时只返回文件路径和带行号正文；起点须为正整数，终点不能为 0 或小于起点，起点越界、反向区间等非法范围返回错误和实际总行数，不返回替代行；终点越过文件末尾时返回交集并注明已到末尾；空文件明确标注；只有请求区间因预算未显示完整时才提示区间内续读；`end_line` 为负数时从末尾倒数；`path` 与非空 `files` 互斥，`files` 为 1–8 项共享顶层 `max_chars` 正文预算（单项 `max_chars` 只限该项），单项错误不影响其余项并列出未返回项与续读 `start_line`；批量也带版本戳（有 `version.json` 时）；超 300 字符的行标注 `[行内截断]`；未指定 `end_line` 时保留默认分页读取行为 |
 | `self_glob` | 按文件名或相对路径通配符列文件，支持逗号分隔的多个模式 |
 
 ### LSP 语义级（需要环境里有对应语言服务器）
@@ -60,6 +60,8 @@ Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重�
 
 - 文本条件默认按字面量匹配；含未转义 `|`、`.*`、字符类或正则转义的 pattern 需要 `is_regex=true`；零命中时工具仅对可安全拆出的字面量候选预检，复杂正则不执行预检并返回 `[搜索纠错]`，按其中的参数修改重试。
 - `search_mode` 默认 `exact`（全量扫描）；`fts5` 只接受 3 字符以上的字面量、不区分大小写，`is_regex=true` 返回错误，`case_sensitive=true`、索引不可用或 pattern 过短时以 `[fts5 降级]` 回退 exact。
+- `self_search` 的生效 `max_matches` 为请求值（默认 40）、管理员 `max_matches_cap`（默认 100）与硬上限 200 的最小值；`offset`/`max_matches` 按命中行（`content`）或文件（`files`/`count`）计，上下文在选定本页命中后合并，不消耗偏移。
+- 超过 300 字符的长行：搜索命中行保留命中位置附近内容并标记 `[行内截断]`；读取和符号位置预览标注 `[行内截断]` 及原行字符数（读取截断行尾部不会靠下一行找回，需用 `self_search` 按行内片段定位）。`self_read` 的所有截断提示计入 16000 字符输出硬上限。
 - `file_glob` 不含目录时匹配文件名，含目录时匹配数据源相对路径，逗号分隔多个模式；不知道路径时先用 `self_glob`，空结果先检查过滤范围。
 
 通用示例：
@@ -95,8 +97,8 @@ Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重�
 |--------|------|--------|------|
 | `sources` | template_list | `[]` | 数据源白名单条目：启用 / 名称 / 绝对路径 / 描述 |
 | `include_astrbot` | bool | `true` | 并入 AstrBot 白名单目录（`workspace` / `skills` / 各插件 skills / `tmp`），自建同名条目优先 |
-| `max_matches_cap` | int | `100` | `self_search` 单次命中条目上限 |
-| `max_read_chars` | int | `32000` | `self_read` 单次返回字符数上限 |
+| `max_matches_cap` | int | `100` | `self_search` 单次命中条目上限（与请求 `max_matches` 默认 40 和硬上限 200 取小值） |
+| `max_read_chars` | int | `32000` | `self_read` 单次返回正文字符预算上限（与请求 `max_chars` 取小值，总输出另受 16000 字符硬上限约束） |
 | `lsp_enabled` | bool | `true` | 启用 LSP 语义工具 |
 | `lsp_idle_minutes` | int | `10` | LSP 服务器空闲多久自动关闭 |
 | `lsp_servers` | list | `[]` | 覆盖探测表，每项 `扩展名\|命令行`（如 `cs\|csharp-ls`） |
