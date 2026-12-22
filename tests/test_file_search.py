@@ -594,6 +594,254 @@ class ReadRangeValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(self.root), result)
 
 
+class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.plugin = Plugin(self.root)
+        self.tool = main.SelfSearchTool(plugin_ref=self.plugin)
+
+    def write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def write_hits(self, rel, total_lines, hit_lines):
+        lines = [
+            f"needle {i:02d}\n" if i in hit_lines else f"pad{i:02d}\n"
+            for i in range(1, total_lines + 1)
+        ]
+        self.write(rel, "".join(lines))
+
+    @staticmethod
+    def hit_positions(text):
+        return [
+            (rel, int(ln))
+            for rel, ln in re.findall(
+                r"(?m)^([^\s:]+):(\d+)(?:: | \[仅保留命中位置\])", text
+            )
+        ]
+
+    async def walk_pages(self, pattern, **kwargs):
+        collected = []
+        texts = []
+        offset = kwargs.pop("offset", 0)
+        for _ in range(200):
+            text = await self.tool.call(
+                None, source="test", pattern=pattern, offset=offset, **kwargs
+            )
+            texts.append(text)
+            collected.extend(self.hit_positions(text))
+            m = re.search(r"offset=(\d+)(?: 起| 继续)", text)
+            if not m:
+                return collected, texts
+            nxt = int(m.group(1))
+            self.assertGreater(nxt, offset, "分页偏移没有前进，可能原地重复")
+            offset = nxt
+        self.fail("分页未能收敛")
+
+    async def test_context_paging_uses_hit_lines_for_offset_limit_and_remain(self):
+        self.write_hits("p.cs", 60, {5, 15, 25, 35, 45, 55})
+        result = await self.tool.call(
+            None,
+            source="test",
+            pattern="needle",
+            context_lines=2,
+            max_matches=2,
+            offset=1,
+        )
+        self.assertEqual(self.hit_positions(result), [("p.cs", 15), ("p.cs", 25)])
+        self.assertIn("还剩 3 条", result)
+        self.assertIn("offset=3 起", result)
+        self.assertIn("p.cs-14- pad14", result)
+
+    async def test_adjacent_and_cross_file_pages_never_drop_repeat_or_pass_eof(self):
+        self.write_hits("a.cs", 40, {1, 2, 3, 12, 13, 39, 40})
+        self.write_hits("b.cs", 25, {1, 5, 6, 7, 24, 25})
+        full = await self.tool.call(
+            None, source="test", pattern="needle", max_matches=100
+        )
+        expected = self.hit_positions(full)
+        self.assertEqual(len(expected), 13)
+
+        for ctx in (0, 1, 2, 4):
+            for limit in (1, 2, 3, 7):
+                with self.subTest(ctx=ctx, limit=limit):
+                    got, pages = await self.walk_pages(
+                        "needle", context_lines=ctx, max_matches=limit
+                    )
+                    self.assertEqual(got, expected)
+                    joined = "\n".join(pages)
+                    for rel, total in (("a.cs", 40), ("b.cs", 25)):
+                        self.assertNotIn(f"{rel}-0-", joined)
+                        self.assertNotIn(f"{rel}-{total + 1}-", joined)
+                        self.assertNotIn(f"{rel}-{total + 2}-", joined)
+                    last_page = pages[-1]
+                    self.assertNotIn("还剩", last_page)
+
+    async def test_budget_cut_keeps_whole_hits_and_exact_next_offset(self):
+        self.write_hits("a.cs", 60, {2, 10, 11, 30, 31, 58})
+        self.write_hits("b.cs", 60, {5, 6, 20, 45, 46, 59})
+        full = await self.tool.call(
+            None, source="test", pattern="needle", max_matches=100
+        )
+        expected = self.hit_positions(full)
+        self.assertEqual(len(expected), 12)
+
+        for cap in (340, 460, 680):
+            with self.subTest(cap=cap):
+                with patch.object(main, "SEARCH_OUTPUT_CAP", cap):
+                    got, pages = await self.walk_pages(
+                        "needle", context_lines=3, max_matches=20
+                    )
+                    self.assertEqual(got, expected)
+                    for page in pages:
+                        self.assertLessEqual(len(page), cap)
+                        self.assertTrue(page.endswith("）") or "needle" in page)
+                    self.assertTrue(
+                        any("输出超限截断" in p or "已缩上下文" in p for p in pages)
+                    )
+
+    async def test_only_context_exceeds_budget_shrinks_context_not_hits(self):
+        self.write_hits("c.cs", 30, {10, 12})
+        # 找到一种输出预算：完整上下文区块放不下，但两个命中行本身都能完整交付
+        found = False
+        for cap in range(200, 900, 5):
+            with patch.object(main, "SEARCH_OUTPUT_CAP", cap):
+                result = await self.tool.call(
+                    None,
+                    source="test",
+                    pattern="needle",
+                    context_lines=6,
+                    max_matches=10,
+                )
+                if "已缩上下文" in result:
+                    found = True
+                    self.assertEqual(
+                        self.hit_positions(result), [("c.cs", 10), ("c.cs", 12)]
+                    )
+                    self.assertLessEqual(len(result), cap)
+                    break
+        self.assertTrue(found, "未找到触发上下文收缩的预算区间")
+
+    async def test_fit_output_uses_locators_without_cutting_lines(self):
+        big = "x.cs:1: " + "y" * 2000
+        groups = [
+            main._PageGroup(1, [big], [big], ["x.cs:1 [仅保留命中位置]"]),
+            main._PageGroup(
+                1, ["y.cs:2: needle"], ["y.cs:2: needle"], ["y.cs:2 [仅保留命中位置]"]
+            ),
+        ]
+        with patch.object(main, "SEARCH_OUTPUT_CAP", 650):
+            result = main._fit_output(
+                "[test] content 模式，命中 2 行", groups, 0, 10, 2
+            )
+        self.assertLessEqual(len(result), 650)
+        for line in result.splitlines():
+            self.assertLess(len(line), 300)
+        self.assertIn("x.cs:1", result)
+
+    async def test_context_reread_failure_keeps_hits_and_marks_incomplete(self):
+        self.write_hits("r.cs", 10, {5})
+        real_open = open
+        target = str(self.root / "r.cs")
+        opened = {"count": 0}
+
+        def flaky_open(file, *args, **kwargs):
+            if str(file) == target:
+                opened["count"] += 1
+                if opened["count"] > 1:
+                    raise OSError(5, "I/O error", target)
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=flaky_open):
+            result = await self.tool.call(
+                None,
+                source="test",
+                pattern="needle",
+                context_lines=2,
+                max_matches=10,
+            )
+        self.assertIn(("r.cs", 5), self.hit_positions(result))
+        self.assertIn("不全", result)
+        self.assertNotIn(str(self.root), result)
+
+    async def test_files_frecency_paging_keeps_order_across_pages(self):
+        for name in ("f0.cs", "f1.cs", "f2.cs", "f3.cs", "f4.cs", "f5.cs"):
+            self.write(name, "needle\n")
+        self.plugin.kv_ready = True
+        self.plugin.kv = {
+            "frecency:test": {"f2.cs": {"s": 10.0, "t": main._now_hours()}}
+        }
+        self.plugin._kv_tasks = set()
+
+        async def fake_save(*_args):
+            return None
+
+        self.plugin._save_kv = fake_save
+
+        pages = []
+        for offset in (0, 2, 4):
+            text = await self.tool.call(
+                None,
+                source="test",
+                pattern="needle",
+                mode="files",
+                max_matches=2,
+                offset=offset,
+            )
+            pages.append(text)
+        self.assertIn("f2.cs", pages[0])
+        self.assertIn("f0.cs", pages[0])
+        self.assertLess(pages[0].index("f2.cs"), pages[0].index("f0.cs"))
+        self.assertIn("f1.cs", pages[1])
+        self.assertIn("f3.cs", pages[1])
+        self.assertNotIn("f0.cs", pages[1])
+        self.assertNotIn("f2.cs", pages[1])
+        self.assertIn("f4.cs", pages[2])
+        self.assertIn("f5.cs", pages[2])
+
+        all_listing = "\n".join(pages)
+        for name in ("f0.cs", "f1.cs", "f2.cs", "f3.cs", "f4.cs", "f5.cs"):
+            self.assertEqual(all_listing.count(name), 1)
+        end = await self.tool.call(
+            None,
+            source="test",
+            pattern="needle",
+            mode="files",
+            max_matches=2,
+            offset=6,
+        )
+        self.assertIn("本页无内容", end)
+
+    async def test_search_numeric_params_reject_bad_types_and_negatives(self):
+        self.write_hits("a.cs", 10, {1, 2, 3})
+        for key, values in (
+            ("max_matches", (0, -1, "5", True)),
+            ("offset", (-1, "x", True)),
+            ("context_lines", (-1, "x", True)),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    result = await self.tool.call(
+                        None,
+                        source="test",
+                        pattern="needle",
+                        **{key: value},
+                    )
+                    self.assertTrue(result.startswith("error:"), result)
+
+        ok = await self.tool.call(
+            None,
+            source="test",
+            pattern="needle",
+            context_lines=99,
+            max_matches=2,
+        )
+        self.assertEqual(len(self.hit_positions(ok)), 2)
+
+
 class SymbolToolBudgetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

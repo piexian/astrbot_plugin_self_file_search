@@ -174,6 +174,56 @@ class FtsSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("b.py: 1", counts)
         self.assertNotIn("还剩", counts)
 
+    async def test_fts5_context_paging_shares_hit_line_units(self):
+        import re
+
+        for rel, total, hits in (
+            ("a.py", 40, {1, 2, 3, 15, 16, 30}),
+            ("b.py", 20, {1, 2, 19, 20}),
+        ):
+            self.write(
+                rel,
+                "".join(
+                    f"needle {i:02d}\n" if i in hits else f"pad{i:02d}\n"
+                    for i in range(1, total + 1)
+                ),
+            )
+
+        def extract(s):
+            return [
+                (r, int(n))
+                for r, n in re.findall(
+                    r"(?m)^([^\s:]+):(\d+)(?:: | \[仅保留命中位置\])", s
+                )
+            ]
+
+        full = await self.call("needle", search_mode="fts5", max_matches=100)
+        expected = extract(full)
+        self.assertEqual(len(expected), 10)
+
+        for ctx in (0, 2, 5):
+            for limit in (1, 3, 4):
+                with self.subTest(ctx=ctx, limit=limit):
+                    got = []
+                    offset = 0
+                    for _ in range(30):
+                        page = await self.call(
+                            "needle",
+                            search_mode="fts5",
+                            context_lines=ctx,
+                            max_matches=limit,
+                            offset=offset,
+                        )
+                        got.extend(extract(page))
+                        m = re.search(r"offset=(\d+) 起", page)
+                        if not m:
+                            break
+                        self.assertGreater(int(m.group(1)), offset)
+                        offset = int(m.group(1))
+                    else:
+                        self.fail("fts5 分页未收敛")
+                    self.assertEqual(got, expected)
+
     async def test_fts5_keeps_context_lines(self):
         self.write("a.py", "before\nneedle\nafter\n")
 

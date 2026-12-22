@@ -608,6 +608,13 @@ def _collect_index_entries(
     return entries, skipped_large, incomplete
 
 
+class _PageGroup(NamedTuple):
+    units: int
+    lines: list[str]
+    singles: list[str]
+    locators: list[str]
+
+
 def _append_paging(head: str, remain: int, limit: int, offset: int, shown: int) -> str:
     """追加剩余条数与预估页数，让模型知道还有多少、要读几页。"""
     if not remain:
@@ -619,21 +626,157 @@ def _append_paging(head: str, remain: int, limit: int, offset: int, shown: int) 
     )
 
 
-def _fit_output(head: str, entries: list[str], offset: int, limit: int) -> str:
-    """拼接正文；超过输出上限时截断并给出翻页提示。"""
-    body = "\n".join(entries)
-    if len(head) + len(body) <= SEARCH_OUTPUT_CAP:
-        return head + "\n" + body
-    shown = len(entries)
-    hint = (
-        "本次已输出 "
-        + str(shown)
-        + " 条：翻页用 offset="
-        + str(offset + shown)
-        + " 继续，或用 file_glob 收窄、max_matches 调小后重搜。"
+def _fit_output(
+    head: str,
+    groups: list[_PageGroup],
+    offset: int,
+    limit: int,
+    total_units: int,
+) -> str:
+    """按顺序完整交付分页单位（绝不切半行），只按实际完整交付的单位推进 next_offset。"""
+    wanted = sum(g.units for g in groups)
+    shrink_note = "（部分区块已缩上下文或仅保留命中位置以适配输出上限）"
+    num_max = max(total_units, offset + limit, 1)
+    normal_suffix = _append_paging("", max(num_max, limit), limit, offset, limit)
+    cut_hint_max = (
+        f"\n…（输出超限截断：本次完整交付 {num_max} 条，剩 {num_max} 条；"
+        f"翻页用 offset={num_max} 继续，或用 file_glob 收窄、context_lines 调小、"
+        "max_matches 调小后重搜）"
     )
-    body = body[: SEARCH_OUTPUT_CAP - len(head)] + "\n…（输出超限截断）" + hint
-    return head + "\n" + body
+    zero_hint = (
+        "…（输出超限截断：当前输出预算不足以完整交付下一项，"
+        "请调小 context_lines 或 max_matches、收窄 file_glob 后重试）"
+    )
+    reserve = len(shrink_note) + max(
+        len(normal_suffix), len(cut_hint_max), len(zero_hint) + 1
+    )
+    budget_for_body = max(0, SEARCH_OUTPUT_CAP - len(head) - reserve)
+
+    out: list[str] = []
+    used = 0
+    delivered = 0
+    shrunk = False
+
+    def fits(lines: list[str]) -> bool:
+        return used + sum(len(x) + 1 for x in lines) <= budget_for_body
+
+    for g in groups:
+        if fits(g.lines):
+            out.extend(g.lines)
+            used += sum(len(x) + 1 for x in g.lines)
+            delivered += g.units
+            continue
+        shrunk = True
+        stopped = False
+        for single, locator in zip(g.singles, g.locators):
+            if fits([single]):
+                out.append(single)
+                used += len(single) + 1
+                delivered += 1
+            elif fits([locator]):
+                out.append(locator)
+                used += len(locator) + 1
+                delivered += 1
+            else:
+                stopped = True
+                break
+        if stopped:
+            break
+
+    while out and out[-1] == "":
+        out.pop()
+    head_out = head + (shrink_note if shrunk else "")
+    body = "\n".join(out)
+
+    if delivered >= wanted:
+        remain = max(0, total_units - offset - delivered)
+        head_out = _append_paging(head_out, remain, limit, offset, delivered)
+        return head_out + ("\n" + body if body else "")
+
+    next_offset = offset + delivered
+    remain = max(0, total_units - next_offset)
+    if delivered == 0:
+        tail = "\n" + zero_hint
+    else:
+        tail = (
+            f"\n…（输出超限截断：本次完整交付 {delivered} 条，剩 {remain} 条；"
+            f"翻页用 offset={next_offset} 继续，或用 file_glob 收窄、context_lines 调小、"
+            "max_matches 调小后重搜）"
+        )
+    return head_out + ("\n" + body if body else "") + tail
+
+
+def _content_groups(
+    root: str,
+    page_hits: list[tuple[str, int]],
+    matches: dict[str, dict[int, str]],
+    ctx_lines: int,
+) -> tuple[list[_PageGroup], set[str]]:
+    """对已经按命中行分页选出的命中合并上下文；返回区块和上下文重读失败的文件。"""
+
+    def single_group(rel: str, line1: int) -> _PageGroup:
+        text = f"{rel}:{line1}: {matches[rel][line1]}"
+        return _PageGroup(1, [text], [text], [f"{rel}:{line1} [仅保留命中位置]"])
+
+    if ctx_lines <= 0:
+        return [single_group(rel, ln) for rel, ln in page_hits], set()
+
+    by_file: dict[str, list[int]] = {}
+    for rel, line1 in page_hits:
+        by_file.setdefault(rel, []).append(line1)
+
+    groups: list[_PageGroup] = []
+    failed_rels: set[str] = set()
+    for rel, sel_lines in by_file.items():
+        line_map = matches[rel]
+        ordered_lines = sorted(sel_lines)
+        selected_set = set(ordered_lines)
+        abs_path = _contain(root, rel)
+        raw_intervals: list[list[int]] = []
+        for line1 in ordered_lines:
+            if raw_intervals and line1 - raw_intervals[-1][1] <= ctx_lines + 1:
+                raw_intervals[-1][1] = max(raw_intervals[-1][1], line1 + ctx_lines)
+            else:
+                raw_intervals.append([max(1, line1 - ctx_lines), line1 + ctx_lines])
+
+        file_lines: dict[int, str] = {}
+        total_lines = 0
+        if abs_path is not None:
+            lo = min(a for a, _ in raw_intervals)
+            hi = max(b for _, b in raw_intervals)
+            try:
+                with open(abs_path, encoding="utf-8", errors="replace") as f:
+                    for i, text in enumerate(f, 1):
+                        total_lines = i
+                        if lo <= i <= hi:
+                            file_lines[i] = text.rstrip()[:MAX_LINE_CHARS]
+            except OSError:
+                file_lines = {}
+
+        intervals = [
+            (a, min(b, total_lines)) for a, b in raw_intervals if a <= total_lines
+        ]
+        covered = {ln for a, b in intervals for ln in ordered_lines if a <= ln <= b}
+        if any(ln not in covered for ln in ordered_lines):
+            failed_rels.add(rel)
+            groups.extend(single_group(rel, ln) for ln in ordered_lines)
+            continue
+
+        for a, b in intervals:
+            hit_nos = [ln for ln in ordered_lines if a <= ln <= b]
+            if not hit_nos:
+                continue
+            lines = [
+                f"{rel}:{i}: {line_map[i]}"
+                if i in selected_set
+                else f"{rel}-{i}- {file_lines.get(i, '')}"
+                for i in range(a, b + 1)
+            ]
+            lines.append("")
+            singles = [f"{rel}:{ln}: {line_map[ln]}" for ln in hit_nos]
+            locators = [f"{rel}:{ln} [仅保留命中位置]" for ln in hit_nos]
+            groups.append(_PageGroup(len(hit_nos), lines, singles, locators))
+    return groups, failed_rels
 
 
 @dataclass
@@ -718,15 +861,15 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 },
                 "context_lines": {
                     "type": "integer",
-                    "description": "Optional N lines before/after each hit (content mode only); default 0",
+                    "description": "Optional 0-10 context lines before/after selected hits (content mode only); context is merged AFTER paging by hit lines and never consumes offset/max_matches; default 0",
                 },
                 "max_matches": {
                     "type": "integer",
-                    "description": "Max entries returned (content=hit lines, files/count=files); default 40",
+                    "description": "Max entries per page (content=hit lines, files/count=files); context lines do not count; default 40",
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Optional; skip the first N entries (paging); default 0",
+                    "description": "Optional non-negative count of entries to skip for paging (content = hit lines, files/count = files); default 0",
                 },
             },
             "required": ["source", "pattern"],
@@ -760,13 +903,23 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             )
         except re.error as exc:
             return _err(f"正则无效：{exc}")
-        limit = max(1, min(int(kwargs.get("max_matches", 40) or 40), 200))
-        offset = max(0, int(kwargs.get("offset", 0) or 0))
-        ctx_lines = (
-            max(0, min(int(kwargs.get("context_lines", 0) or 0), 10))
-            if mode == "content"
-            else 0
-        )
+        try:
+            raw_limit = kwargs.get("max_matches")
+            limit = 40 if raw_limit is None else _strict_int(raw_limit, "max_matches")
+            if limit < 1:
+                raise ValueError("max_matches 必须是正整数")
+            limit = min(limit, 200)
+            raw_offset = kwargs.get("offset")
+            offset = 0 if raw_offset is None else _strict_int(raw_offset, "offset")
+            if offset < 0:
+                raise ValueError("offset 必须是非负整数")
+            raw_ctx = kwargs.get("context_lines")
+            ctx_req = 0 if raw_ctx is None else _strict_int(raw_ctx, "context_lines")
+            if ctx_req < 0:
+                raise ValueError("context_lines 必须是非负整数")
+            ctx_lines = min(ctx_req, 10) if mode == "content" else 0
+        except ValueError as exc:
+            return _err(str(exc))
         globs = _parse_file_globs(kwargs.get("file_glob"))
         exclude = _parse_excludes(kwargs.get("exclude_glob"))
 
@@ -903,39 +1056,46 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             f"total={total} scanned={scanned} incomplete={incomplete}"
         )
         head = f"{_stamp(root)}[{src}] {mode} 模式"
+        sorted_rels = sorted(order)
         if mode == "files":
-            # files 模式按 frecency 排序：常查的文件（Card.cs 这类）排前面。
-            # content/count 不动——content 逐行命中，重排会打乱行号语义。
-            order = self._rank_by_frecency(src, order)
+            # files 按 frecency 排序（同分保持路径字典序）；只在首页记访问，避免翻页间重排。
+            ranked = self._rank_by_frecency(src, sorted_rels)
+            page_rels = ranked[offset : offset + limit]
             entries = [
                 f"{rel}（{len(matches[rel])} 处）{self._frecency_tag(src, rel)}"
-                for rel in order
-            ][offset : offset + limit]
-            head += f"，命中文件 {len(order)} 个"
+                for rel in page_rels
+            ]
+            head += f"，命中文件 {len(ranked)} 个"
             if self.plugin_ref and self.plugin_ref.kv_ready:
                 head += "（按访问频率排序）"
-            # 记一次访问（异步落盘，不阻塞返回）
-            self._bump(src, order[offset : offset + limit])
+            if offset == 0:
+                self._bump(src, page_rels)
+            total_units = len(ranked)
         elif mode == "count":
-            entries = [f"{rel}: {len(matches[rel])}" for rel in order][
-                offset : offset + limit
+            entries = [
+                f"{rel}: {len(matches[rel])}"
+                for rel in sorted_rels[offset : offset + limit]
             ]
-            head += f"，命中文件 {len(order)} 个，共 {total} 处"
+            head += f"，命中文件 {len(sorted_rels)} 个，共 {total} 处"
+            total_units = len(sorted_rels)
         else:
-            rendered = self._render_content(
-                root, order, matches, ctx_lines, limit, offset
-            )
-            entries = rendered
+            entries = []
+            total_units = total
             head += f"，命中 {total} 行"
         if incomplete:
             head += "（达到上限或扫描超时，结果可能不全，可缩小 pattern 或加 file_glob 再搜）"
-        if mode == "content":
-            remain = max(0, total - offset - len(entries))
+        if mode != "content":
+            has_page_items = bool(entries)
+            has_source = bool(order)
         else:
-            remain = max(0, len(order) - offset - len(entries))
-        head = _append_paging(head, remain, limit, offset, len(entries))
-        if not entries:
-            if order:
+            hits = [
+                (rel, line1) for rel in sorted_rels for line1 in sorted(matches[rel])
+            ]
+            page_hits = hits[offset : offset + limit]
+            has_page_items = bool(page_hits)
+            has_source = bool(hits)
+        if not has_page_items:
+            if has_source:
                 return f"{head}，本页无内容，请检查 offset。"
             if candidate_files == 0:
                 if incomplete:
@@ -954,7 +1114,13 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 file_total=correction_file_total,
             )
             return f"{head}，已扫描 {scanned}/{candidate_files} 个候选文件，文件内无命中。{feedback}"
-        return _fit_output(head, entries, offset, limit)
+        if mode == "content":
+            groups, failed_rels = _content_groups(root, page_hits, matches, ctx_lines)
+            if failed_rels:
+                head += "（部分文件上下文重读失败，已保留命中行，结果可能不全）"
+        else:
+            groups = [_PageGroup(1, [e], [e], [e]) for e in entries]
+        return _fit_output(head, groups, offset, limit, total_units)
 
     def _correction_feedback(
         self,
@@ -988,14 +1154,11 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 ]
                 summary = f"{total} 行"
             else:
-                preview = self._render_content(
-                    root,
-                    order,
-                    matches,
-                    0,
-                    CORRECTION_PREVIEW_ENTRIES,
-                    0,
-                )
+                preview = [
+                    f"{rel}:{line1}: {matches[rel][line1]}"
+                    for rel in order
+                    for line1 in sorted(matches[rel])
+                ][:CORRECTION_PREVIEW_ENTRIES]
                 summary = f"{total} 行"
 
         preview_text = ""
@@ -1092,29 +1255,36 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             page = order[offset : offset + limit]
             entries = [f"{rel}{self._frecency_tag(src, rel)}" for rel in page]
             head += f"，索引命中文件 {len(order)} 个（按 bm25 相关性排序）"
-            self._bump(src, page)
+            if offset == 0:
+                self._bump(src, page)
+            total_units = len(order)
+            has_source = bool(scan.candidates)
         elif mode == "count":
             page = scan.order[offset : offset + limit]
             entries = [f"{rel}: {len(scan.matches[rel])}" for rel in page]
             head += f"，命中文件 {len(scan.order)} 个，共 {scan.total} 处"
+            total_units = len(scan.order)
+            has_source = bool(scan.order)
         else:
-            entries = self._render_content(
-                root, scan.order, scan.matches, ctx_lines, limit, offset
-            )
+            entries = []
+            page_hits = [
+                (rel, line1)
+                for rel in scan.order
+                for line1 in sorted(scan.matches[rel])
+            ][offset : offset + limit]
             head += f"，命中 {scan.total} 行"
+            total_units = scan.total
+            has_source = bool(scan.order)
         if mode != "files" and len(scan.candidates) > 1:
             head += "（候选按 bm25 相关性排序）"
         if scan.notes:
             head += "（" + "；".join(scan.notes) + "）"
-        if mode == "content":
-            remain = max(0, scan.total - offset - len(entries))
+        if mode != "content":
+            has_page_items = bool(entries)
         else:
-            pageable = len(scan.candidates) if mode == "files" else len(scan.order)
-            remain = max(0, pageable - offset - len(entries))
-        head = _append_paging(head, remain, limit, offset, len(entries))
-        if not entries:
-            has_page_source = scan.candidates if mode == "files" else scan.order
-            if has_page_source:
+            has_page_items = bool(page_hits)
+        if not has_page_items:
+            if has_source:
                 return f"{head}，本页无内容，请检查 offset。"
             if scan.candidates:
                 if scan.read_incomplete:
@@ -1145,7 +1315,15 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 f"{head}，fts5 索引已同步 {scan.stats.total} 个文件，未命中候选；"
                 "可换 3 字符以上的字面量，或用 search_mode=exact 复核。"
             )
-        return _fit_output(head, entries, offset, limit)
+        if mode == "content":
+            groups, failed_rels = _content_groups(
+                root, page_hits, scan.matches, ctx_lines
+            )
+            if failed_rels:
+                head += "（部分文件上下文重读失败，已保留命中行，结果可能不全）"
+        else:
+            groups = [_PageGroup(1, [e], [e], [e]) for e in entries]
+        return _fit_output(head, groups, offset, limit, total_units)
 
     def _fts_scan(
         self,
@@ -1259,8 +1437,10 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         self, src: str, order: list[str], ranks: dict[str, float]
     ) -> list[str]:
         """bm25 升序（越负越相关），同分按 frecency 降序。"""
+        now = _now_hours()
         return sorted(
-            order, key=lambda rel: (ranks.get(rel, 0.0), -self._score(src, rel))
+            order,
+            key=lambda rel: (ranks.get(rel, 0.0), -self._score(src, rel, now), rel),
         )
 
     def _fts5_degrade_reason(self, pattern: str, kwargs: dict) -> str | None:
@@ -1287,19 +1467,21 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             return f"无法创建索引：{exc}"
         return None
 
-    def _score(self, src: str, rel: str) -> float:
+    def _score(self, src: str, rel: str, now: float | None = None) -> float:
         plugin = self.plugin_ref
         if not (plugin and plugin.kv_ready):
             return 0.0
+        now_h = _now_hours() if now is None else now
         data = _frecency_load(plugin, src)
-        s_old, t_old = data.get(rel, [0.0, _now_hours()])
-        return s_old * (0.5 ** ((_now_hours() - t_old) / FRECENCY_HALF_LIFE_HOURS))
+        s_old, t_old = data.get(rel, [0.0, now_h])
+        return s_old * (0.5 ** ((now_h - t_old) / FRECENCY_HALF_LIFE_HOURS))
 
     def _rank_by_frecency(self, src: str, order: list[str]) -> list[str]:
-        """稳定排序：frecency 降序，同分保持原顺序。"""
+        """稳定排序：frecency 降序，同分保持传入顺序。"""
         if not (self.plugin_ref and self.plugin_ref.kv_ready):
             return list(order)
-        return sorted(order, key=lambda r: -self._score(src, r))
+        now = _now_hours()
+        return sorted(order, key=lambda r: -self._score(src, r, now))
 
     def _frecency_tag(self, src: str, rel: str) -> str:
         return _frecency_annotate(self._score(src, rel))
@@ -1314,61 +1496,6 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         )
         plugin._kv_tasks.add(task)
         task.add_done_callback(plugin._kv_tasks.discard)
-
-    @staticmethod
-    def _render_content(root, order, matches, ctx_lines, limit, offset) -> list[str]:
-        """content 模式渲染：无前后文逐命中行；带前后文按区间合并输出（rg 风格 - 行）。"""
-        out: list[str] = []
-        emitted = 0
-        for rel in order:
-            if emitted >= limit:
-                break
-            line_map = matches[rel]
-            abs_path = _contain(root, rel)
-            if abs_path is None:
-                continue
-            if ctx_lines <= 0:
-                for line1 in sorted(line_map):
-                    if emitted >= limit:
-                        break
-                    if offset:
-                        offset -= 1
-                        continue
-                    out.append(f"{rel}:{line1}: {line_map[line1]}")
-                    emitted += 1
-                continue
-            # 合并命中±context 的行区间
-            intervals: list[list[int]] = []
-            for line1 in sorted(line_map):
-                if intervals and line1 - intervals[-1][1] <= ctx_lines + 1:
-                    intervals[-1][1] = max(intervals[-1][1], line1 + ctx_lines)
-                else:
-                    intervals.append([max(1, line1 - ctx_lines), line1 + ctx_lines])
-            file_lines: dict[int, str] = {}
-            try:
-                with open(abs_path, encoding="utf-8", errors="replace") as f:
-                    for i, text in enumerate(f, 1):
-                        if any(a <= i <= b for a, b in intervals):
-                            file_lines[i] = text.rstrip()[:MAX_LINE_CHARS]
-            except OSError:
-                continue
-            for a, b in intervals:
-                if emitted >= limit:
-                    break
-                if offset:
-                    offset -= 1
-                    continue
-                for i in range(a, b + 1):
-                    if i in line_map:
-                        out.append(f"{rel}:{i}: {file_lines.get(i, '')}")
-                    else:
-                        out.append(f"{rel}-{i}- {file_lines.get(i, '')}")
-                out.append("")
-                emitted += 1
-        # 去掉末尾多余空行
-        while out and out[-1] == "":
-            out.pop()
-        return out
 
 
 class _ReadItem(NamedTuple):
