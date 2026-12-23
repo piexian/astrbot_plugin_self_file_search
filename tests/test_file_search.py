@@ -1079,7 +1079,12 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fts_fallback_keeps_paging_and_limits_empty_results(self):
         self.write("long.txt", ("xy" + "x" * 320 + "\n") * 100)
-        args = dict(source="test", pattern="xy", search_mode="fts5", max_matches=100)
+        args = {
+            "source": "test",
+            "pattern": "xy",
+            "search_mode": "fts5",
+            "max_matches": 100,
+        }
         out = await self.search.call(None, **args)
         self.assertTrue(out.startswith("[fts5 降级]"))
         self.assertLessEqual(len(out), 16000)
