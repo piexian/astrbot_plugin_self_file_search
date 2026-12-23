@@ -1286,12 +1286,12 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             out = await self.read_tool.call(
                 None, source="test", path="Code.cs", max_chars=bad_chars
             )
-        self.assertTrue(out.startswith("error:"), out)
-        self.assertEqual(re.findall(r"(?m)^\s*\d+: ", out), [], out)
+            self.assertTrue(out.startswith("error:"), out)
+            self.assertEqual(re.findall(r"(?m)^\s*\d+: ", out), [], out)
 
     async def test_malformed_admin_budget_config_falls_back_to_defaults(self):
         self.write("many.cs", "needle\n" * 150)
-        for bad_val in ("abc", "", None, True, 0, -5, object()):
+        for bad_val in ("abc", "", None, True, 0, -5, 1.5, float("inf"), object()):
             with self.subTest(val=bad_val):
                 self.plugin.config["max_read_chars"] = bad_val
                 out_r = await self.read_tool.call(
@@ -1310,6 +1310,35 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(re.findall(r"(?m)^many\.cs:\d+: ", out_s)), 40)
         self.plugin.config.pop("max_read_chars", None)
         self.plugin.config.pop("max_matches_cap", None)
+
+    async def test_source_errors_are_bounded_and_hide_absolute_paths(self):
+        self.plugin.config["sources"][0]["path"] = str(self.root / "missing")
+        for tool in (self.search_tool, self.read_tool):
+            missing = await tool.call(None, source="test")
+            self.assertIn("目录不存在", missing)
+            self.assertNotIn(str(self.root), missing)
+            unknown = await tool.call(None, source="s" * 20000)
+            self.assertTrue(unknown.startswith("error:"))
+            self.assertLessEqual(len(unknown), 16000)
+
+    async def test_invalid_version_does_not_interrupt_read_or_search(self):
+        self.write("a.cs", "needle\n")
+        for version in ([], "v1", None, {"versionText": ["bad"]}, {"version": True}):
+            with self.subTest(version=version):
+                self.write("version.json", json.dumps(version))
+                single = await self.read_tool.call(None, source="test", path="a.cs")
+                batch = await self.read_tool.call(
+                    None, source="test", files=[{"path": "a.cs"}]
+                )
+                search = await self.search_tool.call(
+                    None, source="test", pattern="needle"
+                )
+                for out in (single, batch, search):
+                    self.assertTrue(out.startswith("[test] "), out)
+                    self.assertIn("1: needle", out)
+        self.write("version.json", json.dumps({"versionText": {}, "version": 2}))
+        out = await self.read_tool.call(None, source="test", path="a.cs")
+        self.assertTrue(out.startswith("[2] [test] "), out)
 
     async def test_huge_version_or_source_name_stays_within_hard_cap(self):
         self.write("a.cs", "needle\n" * 50)

@@ -124,13 +124,24 @@ def _contain(root: str, rel: str) -> str | None:
 
 
 def _stamp(root: str) -> str:
-    try:
-        with open(os.path.join(root, "version.json"), encoding="utf-8") as f:
-            data = json.load(f)
-        text = str(data.get("versionText") or data.get("version") or "")[:80]
-        return f"[{text}] " if text else ""
-    except (OSError, ValueError):
+    path = _contain(root, "version.json")
+    if path is None:
         return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    for key in ("versionText", "version"):
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text = " ".join(str(value)[:80].split())
+        if text:
+            return f"[{text}] "
+    return ""
 
 
 def _frecency_key(src: str) -> str:
@@ -215,7 +226,7 @@ def _now_hours() -> float:
 
 
 def _err(msg: str) -> str:
-    return f"error: {msg}"
+    return _limit(f"error: {msg}", SEARCH_OUTPUT_CAP)
 
 
 def _strict_int(value: Any, name: str) -> int:
@@ -226,12 +237,12 @@ def _strict_int(value: Any, name: str) -> int:
 
 
 def _cfg_positive_int(value: Any, default: int) -> int:
-    """管理员正整数配置兜底：非整数、布尔或 <=0 时回退默认值，不让配置错误抛异常。"""
-    if isinstance(value, bool):
+    """接受正整数及其字符串形式，其他配置值使用默认上限。"""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except ValueError:
         return default
     return parsed if parsed > 0 else default
 
@@ -359,7 +370,7 @@ def _pick_source(kwargs: dict, cfg: dict) -> tuple[str, str] | str:
         logger.warning(
             f"self file search: data source {src!r} path does not exist: {root}"
         )
-        return _err(f"数据源目录不存在：{root}")
+        return _err(f"数据源 {src!r} 的目录不存在，请检查配置。")
     return src, root
 
 
@@ -927,7 +938,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Optional non-negative count of entries to skip for paging (content = hit lines, files/count = files); default 0",
+                    "description": "Non-negative number of hit lines (content) or files (files/count) to skip; default 0. Use the returned offset, not the requested page size. Results are rescanned on each call.",
                 },
             },
             "required": ["source", "pattern"],
@@ -1611,9 +1622,10 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
         "items), never both. Completed explicit ranges return only the path and "
         "content; only budget truncation or an end beyond EOF adds a range note. "
         "In files batch, top-level max_chars is the shared body budget across items "
-        "(default 8000) and item max_chars caps one item; overall output is capped by "
-        "max_read_chars and the 16000-char hard cap. A [version] prefix appears when "
-        "version.json exists. Lines longer than 300 chars end with [行内截断]."
+        "(default 8000) and item max_chars caps one item. max_read_chars limits the "
+        "body; the 16000-char limit includes headers and hints. Resume at the returned "
+        "start_line. A valid version.json can supply a [version] prefix. Lines over "
+        "300 chars are marked [行内截断] with their original length."
     )
     parameters: dict = Field(
         default_factory=lambda: {
@@ -1674,7 +1686,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 },
                 "max_chars": {
                     "type": "integer",
-                    "description": "Optional positive integer max body chars (default 8000); in files batch this is a shared body budget across items; overall output also obeys max_read_chars and the 16000-char hard cap",
+                    "description": "Positive body character budget (default 8000, limited by max_read_chars); shared across files. The 16000-char output limit includes headers and hints. Resume at the returned start_line.",
                 },
             },
             "required": ["source"],

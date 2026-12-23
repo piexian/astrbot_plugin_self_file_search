@@ -40,12 +40,12 @@
     "hint": "把 AstrBot 自身白名单注册为数据源，名称与自建条目冲突时自建优先。"
   },
   "max_matches_cap": {
-    "description": "self_search 单次命中条目上限（与请求 max_matches 和硬上限 200 取小值；请求未指定时默认 40 也受此上限约束）",
+    "description": "self_search 每页条目上限，须为正整数，非法值按 100 处理。与请求 max_matches（默认 40）和硬上限 200 取最小值。",
     "type": "int",
     "default": 100
   },
   "max_read_chars": {
-    "description": "self_read 单次返回正文字符预算上限（与请求 max_chars 取小值；批量共享该预算，最终总输出另受 16000 字符硬上限约束）",
+    "description": "self_read 正文预算上限，须为正整数，非法值按 32000 处理。批量共享该预算，含提示的总输出不超过 16000 字符。",
     "type": "int",
     "default": 32000
   },
