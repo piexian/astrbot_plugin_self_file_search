@@ -247,7 +247,7 @@ class FileSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_read_failure_makes_correction_scan_incomplete(self):
         self.write("unreadable.cs", "alpha\n")
 
-        with patch.object(main, "_read_lines", return_value=([], False)):
+        with patch.object(main, "_read_lines", return_value=([], None)):
             result = await self.call_search("alpha|beta", file_glob="unreadable.cs")
 
         self.assertIn("扫描不完整", result)
@@ -1181,21 +1181,39 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("p.cs-9- ", result)
 
     async def test_revised_file_between_scan_and_reread_not_mixed(self):
-        self.write("v.cs", "".join(f"line{i}\n" for i in range(1, 21)))
-        groups, failed = main._content_groups(
-            str(self.root), [("v.cs", 10)], {"v.cs": {10: "line10"}}, 2
+        path = self.root / "v.cs"
+        self.write("v.cs", "before\nneedle\nafter\n")
+        _, version = main._read_lines(str(path))
+        args = (
+            str(self.root),
+            [("v.cs", 2)],
+            {"v.cs": {2: "needle"}},
+            1,
+            {"v.cs": version},
         )
+        groups, failed = main._content_groups(*args)
         self.assertFalse(failed)
+        self.assertIn("v.cs-1- before", groups[0].lines)
 
-        # 模拟扫描时读到旧值，重读上下文时文件已改为另一版本
-        self.write("v.cs", "".join(f"CHANGED{i}\n" for i in range(1, 21)))
-        groups2, failed2 = main._content_groups(
-            str(self.root), [("v.cs", 10)], {"v.cs": {10: "line10"}}, 2
+        for hit in ("needle", "different"):
+            with self.subTest(hit=hit):
+                self.write("v.cs", f"CHANGED\n{hit}\nafter\n")
+                groups, failed = main._content_groups(*args)
+                self.assertEqual(failed, {"v.cs"})
+                self.assertEqual(groups[0].lines, ["v.cs:2: needle"])
+
+    async def test_sparse_context_keeps_only_requested_intervals(self):
+        path = str(self.root / "sparse.cs")
+        self.write("sparse.cs", "hit\n" + "gap\n" * 99998 + "hit\n")
+        version = main._file_version(path)
+        context = main._read_context(path, [[1, 3], [99998, 100002]], version)
+        self.assertEqual(list(context), [1, 2, 3, 99998, 99999, 100000])
+        result = await self.search_tool.call(
+            None, source="test", pattern="hit", context_lines=2
         )
-        self.assertTrue(failed2)
-        text = "\n".join(groups2[0].lines)
-        self.assertIn("v.cs:10: line10", text)
-        self.assertNotIn("CHANGED", text)
+        self.assertIn("sparse.cs:1: hit", result)
+        self.assertIn("sparse.cs:100000: hit", result)
+        self.assertEqual(result.count("- gap"), 4)
 
     async def test_eof_continuation_preserves_original_end_and_reports_eof(self):
         self.write("Code.cs", "".join(f"line {i}\n" for i in range(1, 101)))

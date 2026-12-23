@@ -406,13 +406,25 @@ def _is_excluded(rel: str, exclude: list[str]) -> bool:
     return False
 
 
-def _read_lines(path: str) -> tuple[list[str], bool]:
-    """同步读全部行，返回内容和读取是否成功。"""
+_FileVersion = tuple[int, int, int, int, int]
+
+
+def _file_version(path: str) -> _FileVersion:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_lines(path: str) -> tuple[list[str], _FileVersion | None]:
+    """只接受读取期间没有变化的文件，并保留版本信息供上下文重读核对。"""
     try:
+        version = _file_version(path)
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.readlines(), True
+            lines = f.readlines()
+        if _file_version(path) == version:
+            return lines, version
     except OSError:
-        return [], False
+        return [], None
+    return [], None
 
 
 def _compile(pattern: str, case_sensitive: bool, is_regex: bool):
@@ -574,6 +586,7 @@ class FtsScan(NamedTuple):
 
     order: list[str]
     matches: dict[str, dict[int, str]]
+    versions: dict[str, _FileVersion]
     total: int
     scanned: int
     read_incomplete: bool
@@ -742,11 +755,39 @@ def _fit_output(
     return head_out + ("\n" + body if body else "") + tail, delivered
 
 
+def _read_context(
+    path: str | None, intervals: list[list[int]], version: _FileVersion
+) -> dict[int, str] | None:
+    """只保留本页的上下文区间，文件发生变化时放弃整段上下文。"""
+    if path is None:
+        return None
+    context = {}
+    index = 0
+    start, end = intervals[index]
+    try:
+        if _file_version(path) != version:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f, 1):
+                if i < start:
+                    continue
+                context[i] = _clip_line(line.rstrip())
+                if i == end:
+                    index += 1
+                    if index == len(intervals):
+                        break
+                    start, end = intervals[index]
+        return context if _file_version(path) == version else None
+    except OSError:
+        return None
+
+
 def _content_groups(
     root: str,
     page_hits: list[tuple[str, int]],
     matches: dict[str, dict[int, str]],
     ctx_lines: int,
+    versions: dict[str, _FileVersion],
 ) -> tuple[list[_PageGroup], set[str]]:
     """对已经按命中行分页选出的命中合并上下文；返回区块和上下文重读失败的文件。"""
 
@@ -775,59 +816,25 @@ def _content_groups(
             else:
                 raw_intervals.append([max(1, line1 - ctx_lines), line1 + ctx_lines])
 
-        raw_lines: dict[int, str] = {}
-        total_lines = 0
-        read_ok = abs_path is not None
-        if abs_path is not None:
-            lo = min(a for a, _ in raw_intervals)
-            hi = max(b for _, b in raw_intervals)
-            try:
-                with open(abs_path, encoding="utf-8", errors="replace") as f:
-                    for i, text in enumerate(f, 1):
-                        total_lines = i
-                        if lo <= i <= hi:
-                            raw_lines[i] = text.rstrip()
-            except OSError:
-                read_ok = False
-
-        intervals = [
-            (a, min(b, total_lines)) for a, b in raw_intervals if a <= total_lines
-        ]
-        covered = {ln for a, b in intervals for ln in ordered_lines if a <= ln <= b}
-        mismatch = False
-        for ln in ordered_lines:
-            if ln not in raw_lines:
-                mismatch = True
-                break
-            raw_line = raw_lines[ln]
-            expected = line_map[ln]
-            if "[行内截断]" in expected:
-                core = max(expected.split("…"), key=len).rsplit(" [行内截断]", 1)[0]
-                if not core or core not in raw_line:
-                    mismatch = True
-                    break
-            elif raw_line != expected:
-                mismatch = True
-                break
-        if read_ok and covered >= set(ordered_lines) and not mismatch:
-            for a, b in intervals:
-                hit_nos = [ln for ln in ordered_lines if a <= ln <= b]
-                if not hit_nos:
-                    continue
-                lines = [
-                    f"{rel}:{i}: {line_map[i]}"
-                    if i in selected_set
-                    else f"{rel}-{i}- {_clip_line(raw_lines.get(i, ''))}"
-                    for i in range(a, b + 1)
-                ]
-                lines.append("")
-                singles = [f"{rel}:{ln}: {line_map[ln]}" for ln in hit_nos]
-                locators = [f"{rel}:{ln} [仅保留命中位置]" for ln in hit_nos]
-                groups.append(_PageGroup(len(hit_nos), lines, singles, locators))
+        context = _read_context(abs_path, raw_intervals, versions[rel])
+        if context is None or not selected_set.issubset(context):
+            failed_rels.add(rel)
+            groups.extend(single_group(rel, ln) for ln in ordered_lines)
             continue
 
-        failed_rels.add(rel)
-        groups.extend(single_group(rel, ln) for ln in ordered_lines)
+        for a, b in raw_intervals:
+            hit_nos = [ln for ln in ordered_lines if a <= ln <= b]
+            lines = [
+                f"{rel}:{i}: {line_map[i]}"
+                if i in selected_set
+                else f"{rel}-{i}- {context[i]}"
+                for i in range(a, b + 1)
+                if i in context
+            ]
+            lines.append("")
+            singles = [f"{rel}:{ln}: {line_map[ln]}" for ln in hit_nos]
+            locators = [f"{rel}:{ln} [仅保留命中位置]" for ln in hit_nos]
+            groups.append(_PageGroup(len(hit_nos), lines, singles, locators))
     return groups, failed_rels
 
 
@@ -1047,6 +1054,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
     ) -> str:
         # 收集每个文件的命中行号（含行文本），扫描由文件数/时限双封顶
         matches: dict[str, dict[int, str]] = {}
+        versions: dict[str, _FileVersion] = {}
         order: list[str] = []
         total = 0
         scanned = 0
@@ -1082,14 +1090,15 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                         incomplete = True
                         continue
                     scanned += 1
-                    lines, read_ok = await asyncio.to_thread(_read_lines, path)
-                    if not read_ok:
+                    lines, version = await asyncio.to_thread(_read_lines, path)
+                    if version is None:
                         incomplete = True
                         continue
                     for i, line in enumerate(lines, 1):
                         if rx.search(line):
                             if rel not in matches:
                                 matches[rel] = {}
+                                versions[rel] = version
                                 order.append(rel)
                             matches[rel][i] = _clip_match_line(line.rstrip(), rx)
                             total += 1
@@ -1188,7 +1197,9 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             )
             return f"{head}，已扫描 {scanned}/{candidate_files} 个候选文件，文件内无命中。{feedback}"
         if mode == "content":
-            groups, failed_rels = _content_groups(root, page_hits, matches, ctx_lines)
+            groups, failed_rels = await asyncio.to_thread(
+                _content_groups, root, page_hits, matches, ctx_lines, versions
+            )
             if failed_rels:
                 head += "（部分文件上下文重读失败或内容已变更，已仅保留命中行，结果可能不全）"
         else:
@@ -1393,8 +1404,8 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 "可换 3 字符以上的字面量，或用 search_mode=exact 复核。"
             )
         if mode == "content":
-            groups, failed_rels = _content_groups(
-                root, page_hits, scan.matches, ctx_lines
+            groups, failed_rels = await asyncio.to_thread(
+                _content_groups, root, page_hits, scan.matches, ctx_lines, scan.versions
             )
             if failed_rels:
                 head += "（部分文件上下文重读失败或内容已变更，已仅保留命中行，结果可能不全）"
@@ -1460,6 +1471,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         candidates = [rel for rel, _ in filtered]
         ranks = dict(filtered)
         matches: dict[str, dict[int, str]] = {}
+        versions: dict[str, _FileVersion] = {}
         order: list[str] = []
         total = 0
         scanned = 0
@@ -1480,9 +1492,9 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                     if "候选路径越出数据源根目录，已跳过" not in notes:
                         notes.append("候选路径越出数据源根目录，已跳过")
                     continue
-                lines, read_ok = _read_lines(abs_path)
+                lines, version = _read_lines(abs_path)
                 scanned += 1
-                if not read_ok:
+                if version is None:
                     read_incomplete = True
                     if "候选文件读取失败，结果可能不全" not in notes:
                         notes.append("候选文件读取失败，结果可能不全")
@@ -1498,10 +1510,12 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                         break
                 if hit_lines:
                     matches[rel] = hit_lines
+                    versions[rel] = version
                     order.append(rel)
         return FtsScan(
             order=order,
             matches=matches,
+            versions=versions,
             total=total,
             scanned=scanned,
             read_incomplete=read_incomplete,
