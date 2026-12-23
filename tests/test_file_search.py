@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import logging
+import os
 import re
 import sys
 import tempfile
@@ -579,10 +580,14 @@ class ReadRangeValidationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_oserror_message_does_not_leak_root_directory(self):
         real_open = open
-        target = str(self.root / "Code.cs")
+        target = os.path.realpath(self.root / "Code.cs")
+        target_norm = os.path.normcase(target)
+        root_real = os.path.realpath(str(self.root))
 
         def fake_open(file, *args, **kwargs):
-            if str(file) == target:
+            if isinstance(file, (str, os.PathLike)) and (
+                os.path.normcase(os.path.realpath(str(file))) == target_norm
+            ):
                 raise OSError(13, "Permission denied", target)
             return real_open(file, *args, **kwargs)
 
@@ -592,6 +597,7 @@ class ReadRangeValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Permission denied", result)
         self.assertNotIn(target, result)
         self.assertNotIn(str(self.root), result)
+        self.assertNotIn(root_real, result)
 
 
 class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
@@ -745,11 +751,14 @@ class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
     async def test_context_reread_failure_keeps_hits_and_marks_incomplete(self):
         self.write_hits("r.cs", 10, {5})
         real_open = open
-        target = str(self.root / "r.cs")
+        target = os.path.realpath(self.root / "r.cs")
+        target_norm = os.path.normcase(target)
         opened = {"count": 0}
 
         def flaky_open(file, *args, **kwargs):
-            if str(file) == target:
+            if isinstance(file, (str, os.PathLike)) and (
+                os.path.normcase(os.path.realpath(str(file))) == target_norm
+            ):
                 opened["count"] += 1
                 if opened["count"] > 1:
                     raise OSError(5, "I/O error", target)
@@ -763,9 +772,11 @@ class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
                 context_lines=2,
                 max_matches=10,
             )
+        self.assertGreaterEqual(opened["count"], 2)
         self.assertIn(("r.cs", 5), self.hit_positions(result))
         self.assertIn("不全", result)
         self.assertNotIn(str(self.root), result)
+        self.assertNotIn(os.path.realpath(str(self.root)), result)
 
     async def test_files_frecency_paging_keeps_order_across_pages(self):
         for name in ("f0.cs", "f1.cs", "f2.cs", "f3.cs", "f4.cs", "f5.cs"):
@@ -1048,15 +1059,16 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_lsp_location_preview_marks_long_lines(self):
         long_line = "x" * 500
         self.write("loc.cs", long_line + "\n")
-        abs_path = str(self.root / "loc.cs")
+        abs_path = os.path.realpath(self.root / "loc.cs")
+        root_real = os.path.realpath(str(self.root))
         from astrbot_plugin_self_file_search import main as m
 
         with patch.object(m, "uri_to_path", return_value=abs_path):
             out = m._format_locations(
-                str(self.root),
+                root_real,
                 [{"uri": "file:///fake/loc.cs", "range": {"start": {"line": 0}}}],
                 10,
-                str(self.root.resolve()),
+                root_real,
             )
         self.assertIn("行内截断", out)
         self.assertIn("500", out)
