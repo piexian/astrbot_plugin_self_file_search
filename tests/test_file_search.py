@@ -408,6 +408,52 @@ class ReadRangeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("显示 315-316 行", result)
         self.assertIn("start_line=317&end_line=1000", result)
 
+    async def test_real_output_limit_resumes_at_first_undelivered_line(self):
+        (self.root / "a.txt").write_text("x\n" * 3000, encoding="utf-8")
+        for batch in (False, True):
+            for end in (None, 3000, 4000):
+                with self.subTest(batch=batch, end=end):
+                    start = 1
+                    for _ in range(3):
+                        entry = {"path": "a.txt", "start_line": start}
+                        if end is not None:
+                            entry["end_line"] = end
+                        args = {"files": [entry]} if batch else entry
+                        page = await self.tool.call(
+                            None, source="test", max_chars=16000, **args
+                        )
+                        self.assertLessEqual(len(page), 16000)
+                        numbers = [int(n) for n in re.findall(r"(?m)^(\d+): x$", page)]
+                        self.assertTrue(numbers, page[:200])
+                        self.assertEqual(numbers, list(range(start, numbers[-1] + 1)))
+                        if numbers[-1] == 3000:
+                            self.assertNotIn("续读", page)
+                            if end == 4000:
+                                self.assertIn("已到文件末尾", page)
+                            break
+                        self.assertIn(f"start_line={numbers[-1] + 1}", page)
+                        if end is None:
+                            self.assertIn(f"显示 {start}-{numbers[-1]} 行", page)
+                        else:
+                            self.assertIn(f"&end_line={end}", page)
+                        if batch:
+                            self.assertIn("Partial", page)
+                        start = numbers[-1] + 1
+                    else:
+                        self.fail("续读未能到达文件末尾")
+
+    async def test_batch_reserves_resume_for_item_blocked_by_output_only(self):
+        (self.root / "a.txt").write_text("x\n" * 3000, encoding="utf-8")
+        files = [
+            {"path": "a.txt"},
+            {"path": "Code.cs", "start_line": 17, "max_chars": 500},
+        ]
+        result = await self.tool.call(None, source="test", files=files, max_chars=32000)
+        self.assertIn("1: x\n", result)
+        self.assertIn("#2 Code.cs（续读 start_line=17）", result)
+        self.assertNotIn("max_chars 预算不足", result)
+        self.assertLessEqual(len(result), 16000)
+
     async def test_global_output_cap_does_not_invent_an_end_of_file_target(self):
         with patch.object(main, "SEARCH_OUTPUT_CAP", 200):
             result = await self.read(start_line=315, end_line=365)

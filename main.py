@@ -1585,6 +1585,11 @@ class _ReadItem(NamedTuple):
     more: bool
     error: bool = False
     body_chars: int = 0
+    deferred: bool = False
+
+    @property
+    def text(self) -> str:
+        return f"{self.head}\n{self.body}" if self.body else self.head
 
 
 @dataclass
@@ -1694,156 +1699,97 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 return _err("files 不能为空数组，请至少提供 1 个文件或改用 path。")
             if len(files) > 8:
                 return _err("files 一次最多 8 个文件，分多次调用。")
-            try:
-                top_chars = (
-                    _strict_int(kwargs["max_chars"], "max_chars")
-                    if kwargs.get("max_chars") is not None
-                    else 8000
-                )
-            except ValueError as exc:
-                return _err(str(exc))
-            cfg_chars = _cfg_positive_int(cfg.get("max_read_chars", 32000), 32000)
-            budget_cap = min(top_chars, cfg_chars)
-            if budget_cap <= 0:
-                return _err("max_chars 必须是正整数。")
-            remaining_shared = budget_cap
-            prefix = f"{_stamp(root)}[{src}] 批量读取 {len(files)} 个文件"
-            total_items = len(files)
-            blocks: list[str] = []
-            truncated = False
-            failed: list[str] = []
-            unreturned: list[str] = []
-
-            def rest_unreturned(from_idx: int) -> list[str]:
-                pending = []
-                for j in range(from_idx, total_items + 1):
-                    ent = files[j - 1]
-                    raw_s = ent.get("start_line")
-                    s_val = (
-                        raw_s
-                        if isinstance(raw_s, int)
-                        and not isinstance(raw_s, bool)
-                        and raw_s >= 1
-                        else 1
-                    )
-                    rel_j = str(ent.get("path", "") or "").strip() or "(缺少 path)"
-                    pending.append(f"#{j} {rel_j}（续读 start_line={s_val}）")
-                return pending
-
-            def footer_text(
-                unret: list[str],
-                extra_failed: list[str],
-                force_partial: bool = False,
-            ) -> str:
-                all_failed = failed + extra_failed
-                parts: list[str] = []
-                if all_failed:
-                    parts.append(
-                        "部分项未返回："
-                        + "、".join(all_failed)
-                        + "；其余成功项不受影响"
-                    )
-                if unret:
-                    parts.append(
-                        "未返回项（共享预算或输出上限不足）：" + "、".join(unret)
-                    )
-                if truncated or force_partial or unret or all_failed:
-                    parts.append(
-                        "Partial：有文件未显示完整，按各文件提示的 start_line 续读"
-                    )
-                return "\n（" + "；".join(parts) + "）" if parts else ""
-
-            for idx, entry in enumerate(files, 1):
-                rest_un = rest_unreturned(idx + 1)
-                cur_un = rest_unreturned(idx)
-                worst_footer = max(
-                    len(footer_text(rest_un, [cur_un[0]], True)),
-                    len(footer_text(cur_un, [], True)),
-                )
-                used_blocks = sum(len(b) + 1 for b in blocks)
-                item_budget = (
-                    SEARCH_OUTPUT_CAP - len(prefix) - used_blocks - worst_footer - 32
-                )
-                if remaining_shared <= 0 or item_budget <= 0:
-                    unreturned.extend(cur_un)
-                    break
-
-                eff_cap = min(remaining_shared, item_budget)
-                item = self._read_entry(root, entry, eff_cap)
-                if item.error and "max_chars 预算不足" in item.head:
-                    raw_item_max = entry.get("max_chars")
-                    own_cap = (
-                        raw_item_max
-                        if isinstance(raw_item_max, int)
-                        and not isinstance(raw_item_max, bool)
-                        else None
-                    )
-                    if own_cap is None or own_cap > eff_cap:
-                        unreturned.extend(cur_un)
-                        break
-                tag = "，未完可续读" if item.more else ""
-                block = f"[{idx}/{total_items}] {item.head}{tag}"
-                if item.body:
-                    block += f"\n{item.body}"
-                extra_failed = (
-                    [f"#{idx} {item.rel or '(缺少 path)'}"] if item.error else []
-                )
-                candidate = (
-                    prefix
-                    + "\n"
-                    + "\n".join(blocks + [block])
-                    + footer_text(rest_un, extra_failed)
-                )
-                if len(candidate) > SEARCH_OUTPUT_CAP:
-                    unreturned.extend(cur_un)
-                    break
-                blocks.append(block)
-                remaining_shared -= item.body_chars
-                failed.extend(extra_failed)
-                if item.more:
-                    truncated = True
-
-            tail = footer_text(unreturned, [])
-            body_joined = "\n".join(blocks)
-            text = prefix + ("\n" + body_joined if body_joined else "") + tail
-            return _limit(
-                text,
-                SEARCH_OUTPUT_CAP,
-                "输出超限：调小各文件的 max_chars，或拆分 files 后分批读取。",
-            )
-
-        rel = str(kwargs.get("path", "") or "").strip()
-        if not rel:
+        elif not has_path:
             return _err("请提供 path 或 files。")
+
         try:
+            raw_chars = kwargs.get("max_chars")
             top_chars = (
-                _strict_int(kwargs["max_chars"], "max_chars")
-                if kwargs.get("max_chars") is not None
-                else 8000
+                8000 if raw_chars is None else _strict_int(raw_chars, "max_chars")
             )
         except ValueError as exc:
             return _err(str(exc))
         if top_chars <= 0:
             return _err("max_chars 必须是正整数。")
-        cfg_chars = _cfg_positive_int(cfg.get("max_read_chars", 32000), 32000)
-        item = self._read_entry(
-            root,
-            {
-                "path": rel,
-                "start_line": kwargs.get("start_line"),
-                "end_line": kwargs.get("end_line"),
-                "max_chars": None,
-            },
-            min(top_chars, cfg_chars),
-        )
-        text = f"{item.head}\n{item.body}" if item.body else item.head
-        next_hint = (
-            "输出超限：调小 max_chars，从正文末行行号重新读取；"
-            "若指定了 end_line，保持原终点。"
-        )
-        return _limit(f"{_stamp(root)}[{src}] " + text, SEARCH_OUTPUT_CAP, next_hint)
+        budget = min(top_chars, _cfg_positive_int(cfg.get("max_read_chars"), 32000))
+        prefix = f"{_stamp(root)}[{src}] "
+        if files is not None:
+            return self._read_batch(root, files, budget, prefix)
 
-    def _read_entry(self, root: str, entry: dict, budget_cap: int) -> _ReadItem:
+        space = SEARCH_OUTPUT_CAP - len(prefix)
+        item = self._read_entry(root, kwargs, budget, space, space)
+        return _limit(
+            prefix + item.text, SEARCH_OUTPUT_CAP, "输出超限：请缩短路径或数据源名称。"
+        )
+
+    def _read_batch(
+        self, root: str, files: list[dict], budget: int, prefix: str
+    ) -> str:
+        total = len(files)
+        text = f"{prefix}批量读取 {total} 个文件"
+        failed: list[str] = []
+        pending: list[str] = []
+        partial = False
+        for idx, entry in enumerate(files, 1):
+            start = entry.get("start_line")
+            if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+                start = 1
+            rel = str(entry.get("path") or "").strip() or "(缺少 path)"
+            pending.append(f"#{idx} {rel}（续读 start_line={start}）")
+
+        def footer(done: int, truncated: bool, errors: list[str]) -> str:
+            parts = []
+            if errors:
+                parts.append(
+                    "部分项未返回：" + "、".join(errors) + "；其余成功项不受影响"
+                )
+            if done < total:
+                parts.append(
+                    "未返回项（共享预算或输出上限不足）：" + "、".join(pending[done:])
+                )
+            if truncated or parts:
+                parts.append(
+                    "Partial：有文件未显示完整，按各文件提示的 start_line 续读"
+                )
+            return "\n（" + "；".join(parts) + "）" if parts else ""
+
+        tail = footer(0, False, failed)
+        for idx, entry in enumerate(files, 1):
+            label = f"\n[{idx}/{total}] "
+            space = SEARCH_OUTPUT_CAP - len(text) - len(label)
+            complete_space = space - len(footer(idx, partial, failed))
+            partial_space = space - len(footer(idx, True, failed))
+            if budget <= 0 or complete_space <= 0:
+                break
+
+            item = self._read_entry(root, entry, budget, complete_space, partial_space)
+            if item.deferred:
+                break
+            if item.error:
+                errors = [*failed, f"#{idx} {item.rel or '(缺少 path)'}"]
+            else:
+                errors = failed
+            next_tail = footer(idx, partial or item.more, errors)
+            if len(item.text) + len(next_tail) > space:
+                break
+            text += label + item.text
+            budget -= item.body_chars
+            failed = errors
+            partial |= item.more
+            tail = next_tail
+
+        return _limit(
+            text + tail, SEARCH_OUTPUT_CAP, "输出超限：请拆分 files 后分批读取。"
+        )
+
+    def _read_entry(
+        self,
+        root: str,
+        entry: dict,
+        budget_cap: int,
+        complete_space: int,
+        partial_space: int,
+    ) -> _ReadItem:
         """读单个条目，区分正常、空文件、跨尾、起点越界、非法范围和预算截断。"""
         rel = str(entry.get("path", "") or "").strip()
         if not rel:
@@ -1925,56 +1871,69 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
 
         out: list[str] = []
         used = 0
-        first_piece_len = 0
+        output_limited = False
         for i in range(start, stop + 1):
             piece = f"{i}: {_clip_line(lines[i - 1].rstrip())}\n"
-            if i == start:
-                first_piece_len = len(piece)
-            if used + len(piece) > max_chars:
+            if i == start and len(piece) > max_chars:
+                return _ReadItem(
+                    rel,
+                    f"{rel}: max_chars 预算不足，无法完整显示第 {start} 行"
+                    f"（至少需 {len(piece)} 字符，请调大 max_chars 后重试）",
+                    "",
+                    False,
+                    error=True,
+                    deferred=item_max is None or item_max > budget_cap,
+                )
+            if used + len(piece) > min(max_chars, complete_space):
+                output_limited = complete_space < max_chars
                 break
             out.append(piece)
             used += len(piece)
 
-        if not out:
-            return _ReadItem(
-                rel,
-                f"{rel}: max_chars 预算不足，无法完整显示第 {start} 行"
-                f"（至少需 {first_piece_len} 字符，请调大 max_chars 后重试）",
-                "",
-                False,
-                True,
-            )
-
         end = start + len(out) - 1
-        body = "".join(out)
-        if end >= stop:
+        if end == stop:
+            head = rel
             if cross_eof:
-                head = f"{rel}（已到文件末尾，共 {total} 行）"
-            else:
-                head = (
-                    rel if bounded else f"{rel}（共 {total} 行，显示 {start}-{end} 行）"
-                )
-            return _ReadItem(rel, head, body, False, body_chars=used)
+                head += f"（已到文件末尾，共 {total} 行）"
+            elif not bounded:
+                head += f"（共 {total} 行，显示 {start}-{end} 行）"
+            if len(head) + 1 + used <= complete_space:
+                return _ReadItem(rel, head, "".join(out), False, body_chars=used)
 
-        nxt = end + 1
-        if bounded:
-            end_hint = raw_end if cross_eof else stop
-            body += (
-                f"\n（请求区间未显示完整，续读：start_line={nxt}&end_line={end_hint}）"
-            )
-            return _ReadItem(rel, rel, body, True, body_chars=used)
-        left_lines = stop - end
-        left_chars = sum(len(x) for x in lines[end:stop])
-        pages = max(1, -(-left_chars // max(max_chars, 1)))
-        page_end = min(stop, nxt + max(1, len(out)) - 1)
-        head = (
-            f"{rel}（共 {total} 行，显示 {start}-{end} 行，还剩 {left_lines} 行未读"
-            f"（约 {left_chars} 字符，按当前 max_chars 估计还需 {pages} 次）；"
-            f"续读：start_line={nxt}（读到文件末尾则用"
-            f" start_line={nxt}&end_line={stop}，只读下一页用"
-            f" start_line={nxt}&end_line={page_end}）"
+        # 逐行退回，直到正文和按实际末行生成的续读说明能一起放下。
+        left_chars = 0 if bounded else sum(len(x) for x in lines[end:stop])
+        while out:
+            nxt = end + 1
+            head = rel
+            note = ""
+            if bounded:
+                end_hint = raw_end if cross_eof else stop
+                reason = (
+                    "请求区间未显示完整"
+                    if not output_limited
+                    else "输出超限，保持原终点"
+                )
+                note = f"\n（{reason}，续读：start_line={nxt}&end_line={end_hint}）"
+            else:
+                pages = max(1, -(-left_chars // max_chars))
+                page_end = min(stop, end + len(out))
+                head += (
+                    f"（共 {total} 行，显示 {start}-{end} 行，还剩 {stop - end} 行未读"
+                    f"（约 {left_chars} 字符，按当前 max_chars 估计还需 {pages} 次）；"
+                    f"续读：start_line={nxt}（读到文件末尾则用"
+                    f" start_line={nxt}&end_line={stop}，只读下一页用"
+                    f" start_line={nxt}&end_line={page_end}））"
+                )
+            if end < stop and len(head) + 1 + used + len(note) <= partial_space:
+                return _ReadItem(rel, head, "".join(out) + note, True, body_chars=used)
+            used -= len(out.pop())
+            left_chars += len(lines[end - 1])
+            end -= 1
+            output_limited = True
+
+        return _ReadItem(
+            rel, f"{rel}: 输出超限，无法完整显示第 {start} 行", "", False, deferred=True
         )
-        return _ReadItem(rel, head, body, True, body_chars=used)
 
 
 @dataclass
