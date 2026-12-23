@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import time
 import urllib.parse
+from pathlib import Path
 
 from astrbot.api import logger
 
@@ -143,13 +144,11 @@ def guess_ext(root: str) -> str | None:
             ext = fn.rsplit(".", 1)[-1].lower() if "." in fn else ""
             if ext in LSP_CANDIDATES:
                 counts[ext] = counts.get(ext, 0) + 1
-    return max(counts, key=counts.get) if counts else None
+    return max(counts, key=counts.__getitem__, default=None)
 
 
 def _path_to_uri(path: str) -> str:
-    return urllib.parse.quote(
-        "file:///" + os.path.abspath(path).replace("\\", "/"), safe="/:"
-    )
+    return Path(os.path.abspath(path)).as_uri()
 
 
 def uri_to_path(uri: str) -> str:
@@ -285,18 +284,13 @@ def _is_windows() -> bool:
 
 
 async def _spawn_lsp_process(argv: list[str], cwd: str):
-    options = (
-        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-        if _is_windows()
-        else {}
-    )
     return await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
-        **options,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
@@ -481,7 +475,7 @@ class LSPClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
-    def _send_raw(
+    async def _send_raw(
         self, method: str, params, is_notify: bool, msg_id: int | None = None
     ) -> None:
         if not (self.proc and self.proc.stdin):
@@ -492,6 +486,7 @@ class LSPClient:
         if not is_notify:
             payload["id"] = msg_id
         self.proc.stdin.write(self._frame(payload))
+        await self.proc.stdin.drain()
 
     async def _send_response(
         self, msg_id, result=None, error: dict | None = None
@@ -527,11 +522,9 @@ class LSPClient:
         await self._send_response(message.get("id"), result=result)
 
     async def _notify(self, method: str, params) -> None:
-        self._send_raw(method, params, is_notify=True)
-        await self.proc.stdin.drain()
+        await self._send_raw(method, params, is_notify=True)
 
-    async def _read_frame(self, method: str) -> dict:
-        reader = self.proc.stdout
+    async def _read_frame(self, reader: asyncio.StreamReader, method: str) -> dict:
         if self._body_length is None:
             header = await reader.readuntil(b"\r\n\r\n")
             match = re.search(rb"Content-Length: (\d+)", header)
@@ -546,7 +539,9 @@ class LSPClient:
         if not self.proc or not self.proc.stdout:
             raise RuntimeError("服务器进程未运行")
         try:
-            return await asyncio.wait_for(self._read_frame(method), timeout=timeout)
+            return await asyncio.wait_for(
+                self._read_frame(self.proc.stdout, method), timeout=timeout
+            )
         except asyncio.IncompleteReadError as exc:
             raise self._process_error(method) from exc
 
@@ -574,8 +569,7 @@ class LSPClient:
             self._next_id += 1
             msg_id = self._next_id
             self.last_used = time.monotonic()
-            self._send_raw(method, params, is_notify=False, msg_id=msg_id)
-            await self.proc.stdin.drain()
+            await self._send_raw(method, params, is_notify=False, msg_id=msg_id)
             deadline = time.monotonic() + timeout
             while True:
                 remaining = deadline - time.monotonic()

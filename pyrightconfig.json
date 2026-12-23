@@ -1,0 +1,6 @@
+{
+  "include": ["*.py", "tests"],
+  "extraPaths": ["..", "tests"],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic"
+}

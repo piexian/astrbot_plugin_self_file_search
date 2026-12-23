@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 from astrbot.api import AstrBotConfig, logger, star
 from astrbot.core.agent.run_context import ContextWrapper
-from astrbot.core.agent.tool import FunctionTool, ToolExecResult
+from astrbot.core.agent.tool import FunctionTool
 from astrbot.core.astr_agent_context import AstrAgentContext
 from pydantic import Field
 from pydantic.dataclasses import dataclass
@@ -947,8 +947,8 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         cfg = self.plugin_ref.config if self.plugin_ref else {}
         picked = _pick_source(kwargs, cfg)
         if isinstance(picked, str):
@@ -1695,8 +1695,8 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         cfg = self.plugin_ref.config if self.plugin_ref else {}
         picked = _pick_source(kwargs, cfg)
         if isinstance(picked, str):
@@ -1816,7 +1816,14 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             return _ReadItem(rel, f"{rel}: 路径越界或非法", "", False, True)
         if not os.path.isfile(abs_path):
             return _ReadItem(rel, f"{rel}: 文件不存在", "", False, True)
-        param_err = ""
+        try:
+            with open(abs_path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            return _ReadItem(rel, f"{rel}: 读取失败（{reason}）", "", False, True)
+
+        total = len(lines)
         try:
             item_max = entry.get("max_chars")
             max_chars = (
@@ -1830,27 +1837,12 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             if start < 1:
                 raise ValueError("start_line 必须是正整数")
             raw_end = entry.get("end_line")
-            bounded = raw_end is not None
-            end_val = None
-            if bounded:
-                end_val = _strict_int(raw_end, "end_line")
-                if end_val == 0:
-                    raise ValueError("end_line 不能为 0（最后一行请用 -1）")
+            end_val = None if raw_end is None else _strict_int(raw_end, "end_line")
+            if end_val == 0:
+                raise ValueError("end_line 不能为 0（最后一行请用 -1）")
         except ValueError as exc:
-            param_err = str(exc)
+            return _ReadItem(rel, f"{rel}: {exc}（共 {total} 行）", "", False, True)
 
-        try:
-            with open(abs_path, encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-        except OSError as exc:
-            reason = exc.strerror or type(exc).__name__
-            return _ReadItem(rel, f"{rel}: 读取失败（{reason}）", "", False, True)
-
-        total = len(lines)
-        if param_err:
-            return _ReadItem(
-                rel, f"{rel}: {param_err}（共 {total} 行）", "", False, True
-            )
         if total == 0:
             return _ReadItem(rel, f"{rel}（空文件，共 0 行）", "", False)
         if start > total:
@@ -1863,7 +1855,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             )
 
         cross_eof = False
-        if bounded:
+        if end_val is not None:
             stop = total + 1 + end_val if end_val < 0 else end_val
             if stop < 1:
                 return _ReadItem(
@@ -1913,18 +1905,18 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             head = rel
             if cross_eof:
                 head += f"（已到文件末尾，共 {total} 行）"
-            elif not bounded:
+            elif end_val is None:
                 head += f"（共 {total} 行，显示 {start}-{end} 行）"
             if len(head) + 1 + used <= complete_space:
                 return _ReadItem(rel, head, "".join(out), False, body_chars=used)
 
         # 逐行退回，直到正文和按实际末行生成的续读说明能一起放下。
-        left_chars = 0 if bounded else sum(len(x) for x in lines[end:stop])
+        left_chars = 0 if end_val is not None else sum(len(x) for x in lines[end:stop])
         while out:
             nxt = end + 1
             head = rel
             note = ""
-            if bounded:
+            if end_val is not None:
                 end_hint = raw_end if cross_eof else stop
                 reason = (
                     "请求区间未显示完整"
@@ -1990,8 +1982,8 @@ class SelfGlobTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         cfg = self.plugin_ref.config if self.plugin_ref else {}
         picked = _pick_source(kwargs, cfg)
         if isinstance(picked, str):
@@ -2091,8 +2083,8 @@ class SelfSymbolsTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         cfg = self.plugin_ref.config if self.plugin_ref else {}
         picked = _pick_source(kwargs, cfg)
         if isinstance(picked, str):
@@ -2220,8 +2212,8 @@ class SelfRefsTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         return await self._run("refs", kwargs)
 
     async def _run(self, mode: str, kwargs: dict) -> str:
@@ -2323,8 +2315,8 @@ class SelfDefTool(FunctionTool[AstrAgentContext]):
     plugin_ref: Any = None
 
     async def call(
-        self, context: ContextWrapper[AstrAgentContext], **kwargs
-    ) -> ToolExecResult:
+        self, context: ContextWrapper[AstrAgentContext] | None, **kwargs
+    ) -> str:
         return await SelfRefsTool(plugin_ref=self.plugin_ref)._run("def", kwargs)
 
 
