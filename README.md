@@ -38,8 +38,8 @@ https://github.com/piexian/astrbot_plugin_self_file_search
 
 | 工具 | 功能 |
 |------|------|
-| `self_search` | 目录内 grep：`mode=content`（命中行，默认）/ `files`（命中文件）/ `count`（每文件计数）；支持正则、大小写、前后文、分页、排除模式；`file_glob` 支持文件名、相对路径和逗号分隔的多个模式；空结果区分无候选文件、无内容命中与扫描不完整；`search_mode=fts5` 使用插件数据目录的 SQLite 索引 |
-| `self_read` | 读取带行号的文件内容；显式指定 `start_line`/`end_line` 时只返回文件路径和带行号正文；只有请求区间自身被预算截断时才提示区间内续读；`end_line` 为负数时从末尾倒数；`files` 最多批量读取 8 项；未指定 `end_line` 时保留默认读取行为 |
+| `self_search` | 搜索命中行（`content`）、文件名（`files`）或每个文件的命中数（`count`），支持正则、大小写、通配符过滤和分页。输出空间不足时优先缩减上下文。重读失败或文件变化时保留命中并标注结果不全。`files` 只记录首页实际返回的文件访问。 |
+| `self_read` | 按行号读文件。`start_line` 从 1 开始，`end_line` 包含在内，负数从末尾倒数。非法范围返回错误和总行数，终点越过末尾时只返回有效部分。`path` 和 `files`（1–8 项）互斥。批量共享 `max_chars` 正文预算，单项可另设上限；结果列出失败项、未返回项和续读位置。 |
 | `self_glob` | 按文件名或相对路径通配符列文件，支持逗号分隔的多个模式 |
 
 ### LSP 语义级（需要环境里有对应语言服务器）
@@ -60,6 +60,10 @@ Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重�
 
 - 文本条件默认按字面量匹配；含未转义 `|`、`.*`、字符类或正则转义的 pattern 需要 `is_regex=true`；零命中时工具仅对可安全拆出的字面量候选预检，复杂正则不执行预检并返回 `[搜索纠错]`，按其中的参数修改重试。
 - `search_mode` 默认 `exact`（全量扫描）；`fts5` 只接受 3 字符以上的字面量、不区分大小写，`is_regex=true` 返回错误，`case_sensitive=true`、索引不可用或 pattern 过短时以 `[fts5 降级]` 回退 exact。
+- `self_search` 的生效 `max_matches` 为请求值（默认 40）、管理员 `max_matches_cap`（默认 100）与硬上限 200 的最小值；`offset`/`max_matches` 按命中行（`content`）或文件（`files`/`count`）计，上下文在选定本页命中后合并，不消耗偏移。
+- 翻页时请沿用结果中的 `offset` 或 `start_line`。每次调用都会重新读取文件；如果文件内容或访问频率排序发生变化，后续页面也会变化。
+- 搜索和读取的总输出上限为 16000 字符，包含标题、版本戳和提示。版本戳取自数据源根目录的 `version.json`（优先 `versionText`，其次 `version`），最多 80 个字符，格式无效时省略。
+- 超过 300 字符的行会标注行内截断。搜索和纠错预览保留命中附近的内容，读取和符号位置预览注明原行长度。要查看行尾，请用 `self_search` 搜索行内片段。
 - `file_glob` 不含目录时匹配文件名，含目录时匹配数据源相对路径，逗号分隔多个模式；不知道路径时先用 `self_glob`，空结果先检查过滤范围。
 
 通用示例：
@@ -95,8 +99,8 @@ Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重�
 |--------|------|--------|------|
 | `sources` | template_list | `[]` | 数据源白名单条目：启用 / 名称 / 绝对路径 / 描述 |
 | `include_astrbot` | bool | `true` | 并入 AstrBot 白名单目录（`workspace` / `skills` / 各插件 skills / `tmp`），自建同名条目优先 |
-| `max_matches_cap` | int | `100` | `self_search` 单次命中条目上限 |
-| `max_read_chars` | int | `32000` | `self_read` 单次返回字符数上限 |
+| `max_matches_cap` | int | `100` | 搜索每页条目上限，非正整数配置按默认值处理 |
+| `max_read_chars` | int | `32000` | 单次读取的正文预算上限，与请求 `max_chars`（默认 8000）取较小值，非法配置按默认值处理 |
 | `lsp_enabled` | bool | `true` | 启用 LSP 语义工具 |
 | `lsp_idle_minutes` | int | `10` | LSP 服务器空闲多久自动关闭 |
 | `lsp_servers` | list | `[]` | 覆盖探测表，每项 `扩展名\|命令行`（如 `cs\|csharp-ls`） |
