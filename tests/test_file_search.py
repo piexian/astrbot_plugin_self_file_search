@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import json
 import logging
 import os
 import re
@@ -496,11 +497,13 @@ class ReadRangeValidationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(start_line=bad_start):
                 result = await self.read(start_line=bad_start, end_line=5)
                 self.assertEqual(self.numbered_lines(result), [])
+                self.assertIn("共 100 行", result)
 
         for bad_end in (0, "abc", "", True, -500):
             with self.subTest(end_line=bad_end):
                 result = await self.read(start_line=1, end_line=bad_end)
                 self.assertEqual(self.numbered_lines(result), [])
+                self.assertIn("共 100 行", result)
                 self.assertIn("end_line", result)
 
         omitted_start = await self.read(end_line=-1)
@@ -740,9 +743,10 @@ class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         with patch.object(main, "SEARCH_OUTPUT_CAP", 650):
-            result = main._fit_output(
+            result, delivered = main._fit_output(
                 "[test] content 模式，命中 2 行", groups, 0, 10, 2
             )
+        self.assertGreaterEqual(delivered, 1)
         self.assertLessEqual(len(result), 650)
         for line in result.splitlines():
             self.assertLess(len(line), 300)
@@ -1072,6 +1076,304 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIn("行内截断", out)
         self.assertIn("500", out)
+
+
+class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.plugin = Plugin(self.root)
+        self.read_tool = main.SelfReadTool(plugin_ref=self.plugin)
+        self.search_tool = main.SelfSearchTool(plugin_ref=self.plugin)
+
+    def write(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    async def test_partial_reread_oserror_never_emits_blank_context(self):
+        self.write("p.cs", "".join(f"line{i}\n" for i in range(1, 21)))
+        target_norm = os.path.normcase(os.path.realpath(self.root / "p.cs"))
+        real_open = open
+        calls = {"n": 0}
+
+        def mid_fail_open(file, *args, **kwargs):
+            if (
+                isinstance(file, (str, os.PathLike))
+                and os.path.normcase(os.path.realpath(str(file))) == target_norm
+            ):
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    import contextlib
+
+                    @contextlib.contextmanager
+                    def cm():
+                        with real_open(file, encoding="utf-8", errors="replace") as f:
+
+                            def lines():
+                                for i, line in enumerate(f, 1):
+                                    if i == 12:
+                                        raise OSError(5, "I/O error")
+                                    yield line
+
+                            yield lines()
+
+                    return cm()
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=mid_fail_open):
+            result = await self.search_tool.call(
+                None,
+                source="test",
+                pattern="^line10$",
+                is_regex=True,
+                context_lines=3,
+            )
+        self.assertIn("结果可能不全", result)
+        self.assertIn("p.cs:10: line10", result)
+        self.assertNotIn("p.cs-9- ", result)
+
+    async def test_revised_file_between_scan_and_reread_not_mixed(self):
+        self.write("v.cs", "".join(f"line{i}\n" for i in range(1, 21)))
+        groups, failed = main._content_groups(
+            str(self.root), [("v.cs", 10)], {"v.cs": {10: "line10"}}, 2
+        )
+        self.assertFalse(failed)
+
+        # 模拟扫描时读到旧值，重读上下文时文件已改为另一版本
+        self.write("v.cs", "".join(f"CHANGED{i}\n" for i in range(1, 21)))
+        groups2, failed2 = main._content_groups(
+            str(self.root), [("v.cs", 10)], {"v.cs": {10: "line10"}}, 2
+        )
+        self.assertTrue(failed2)
+        text = "\n".join(groups2[0].lines)
+        self.assertIn("v.cs:10: line10", text)
+        self.assertNotIn("CHANGED", text)
+
+    async def test_eof_continuation_preserves_original_end_and_reports_eof(self):
+        self.write("Code.cs", "".join(f"line {i}\n" for i in range(1, 101)))
+        first = await self.read_tool.call(
+            None,
+            source="test",
+            path="Code.cs",
+            start_line=90,
+            end_line=500,
+            max_chars=45,
+        )
+        m = re.search(r"start_line=(\d+)&end_line=(\d+)", first)
+        self.assertIsNotNone(m, first)
+        self.assertEqual(int(m.group(2)), 500)
+        second = await self.read_tool.call(
+            None,
+            source="test",
+            path="Code.cs",
+            start_line=int(m.group(1)),
+            end_line=int(m.group(2)),
+            max_chars=4000,
+        )
+        self.assertIn("100: line 100\n", second)
+        self.assertIn("已到文件末尾", second)
+        self.assertNotIn("续读", second)
+
+    async def test_all_range_validation_errors_carry_total_lines(self):
+        self.write("Code.cs", "".join(f"line {i}\n" for i in range(1, 101)))
+        for kwargs in (
+            {"start_line": 0},
+            {"start_line": "abc"},
+            {"start_line": True},
+            {"end_line": 0},
+            {"end_line": "bad"},
+            {"start_line": 50, "end_line": 10},
+            {"start_line": 200},
+        ):
+            with self.subTest(kwargs=kwargs):
+                out = await self.read_tool.call(
+                    None, source="test", path="Code.cs", **kwargs
+                )
+                self.assertIn("共 100 行", out)
+                self.assertEqual(re.findall(r"(?m)^\s*\d+: ", out), [], out)
+        for bad_chars in ("bad", 0, True):
+            out = await self.read_tool.call(
+                None, source="test", path="Code.cs", max_chars=bad_chars
+            )
+        self.assertTrue(out.startswith("error:"), out)
+        self.assertEqual(re.findall(r"(?m)^\s*\d+: ", out), [], out)
+
+    async def test_malformed_admin_budget_config_falls_back_to_defaults(self):
+        self.write("many.cs", "needle\n" * 150)
+        for bad_val in ("abc", "", None, True, 0, -5, object()):
+            with self.subTest(val=bad_val):
+                self.plugin.config["max_read_chars"] = bad_val
+                out_r = await self.read_tool.call(
+                    None, source="test", path="many.cs", max_chars=100
+                )
+                self.assertIn("1: needle", out_r)
+                batch_r = await self.read_tool.call(
+                    None, source="test", files=[{"path": "many.cs"}], max_chars=100
+                )
+                self.assertIn("1: needle", batch_r)
+
+                self.plugin.config["max_matches_cap"] = bad_val
+                out_s = await self.search_tool.call(
+                    None, source="test", pattern="needle"
+                )
+                self.assertEqual(len(re.findall(r"(?m)^many\.cs:\d+: ", out_s)), 40)
+        self.plugin.config.pop("max_read_chars", None)
+        self.plugin.config.pop("max_matches_cap", None)
+
+    async def test_huge_version_or_source_name_stays_within_hard_cap(self):
+        self.write("a.cs", "needle\n" * 50)
+        self.write("version.json", json.dumps({"versionText": "v" * 20000}))
+        long_src = "s" * 20000
+        self.plugin.config["sources"] = [
+            {"name": long_src, "path": str(self.root), "desc": ""}
+        ]
+        for search_mode in ("exact", "fts5"):
+            for mode in ("content", "files", "count"):
+                out = await self.search_tool.call(
+                    None,
+                    source=long_src,
+                    pattern="needle",
+                    search_mode=search_mode,
+                    mode=mode,
+                    max_matches=50,
+                )
+                self.assertLessEqual(len(out), 16000, (search_mode, mode))
+        for read_out in (
+            await self.read_tool.call(
+                None, source=long_src, path="a.cs", start_line=1, end_line=30
+            ),
+            await self.read_tool.call(
+                None, source=long_src, files=[{"path": "a.cs"}] * 3
+            ),
+        ):
+            self.assertLessEqual(len(read_out), 16000)
+        # 无 version.json 普通目录不受影响
+        (self.root / "version.json").unlink()
+        plain = await self.search_tool.call(
+            None, source=long_src, pattern="needle", max_matches=3
+        )
+        self.assertNotIn("[v" * 10, plain)
+        self.assertLessEqual(len(plain), 16000)
+
+    async def test_files_mode_bumps_only_delivered_items_exact_and_fts5(self):
+        async def fake_save(*_args):
+            return None
+
+        self.plugin.kv_ready = True
+        self.plugin.kv = {}
+        self.plugin._kv_tasks = set()
+        self.plugin._save_kv = fake_save
+        for i in range(40):
+            self.write(f"f{i:02d}.cs", f"needle {i}\n")
+        with patch.object(main, "SEARCH_OUTPUT_CAP", 300):
+            out_ex = await self.search_tool.call(
+                None,
+                source="test",
+                pattern="needle",
+                mode="files",
+                max_matches=40,
+            )
+        bucket_ex = self.plugin.kv.get("frecency:test") or {}
+        bumped_ex = {k for k, v in bucket_ex.items() if v["s"] > 0}
+        shown_ex = set(re.findall(r"(?m)^([^\s（]+)\.cs（", out_ex))
+        self.assertTrue(shown_ex)
+        self.assertLess(len(shown_ex), 40)
+        self.assertEqual(bumped_ex, {f"{s}.cs" for s in shown_ex})
+
+        # FTS5 files 模式同样只给真实交付的条目记访问
+        self.plugin.kv = {}
+        idx_plugin = types.SimpleNamespace(
+            config=self.plugin.config,
+            kv_ready=True,
+            kv=self.plugin.kv,
+            _kv_tasks=set(),
+            _save_kv=fake_save,
+            search_index_path=str(self.root / "idx_review"),
+        )
+        with patch.object(main, "SEARCH_OUTPUT_CAP", 600):
+            out_fts = await main.SelfSearchTool(plugin_ref=idx_plugin).call(
+                None,
+                source="test",
+                pattern="needle",
+                mode="files",
+                search_mode="fts5",
+                max_matches=40,
+            )
+        self.assertTrue(out_fts, out_fts)
+        bucket_fts = idx_plugin.kv.get("frecency:test") or {}
+        bumped_fts = {k for k, v in bucket_fts.items() if v["s"] > 0}
+        shown_fts = {m + ".cs" for m in re.findall(r"(?m)^([^\s（]+)\.cs", out_fts)}
+        self.assertEqual(bumped_fts, shown_fts)
+
+    async def test_batch_budget_fuzz_never_exceeds_cap_and_keeps_resume(self):
+        self.write("version.json", json.dumps({"versionText": "vFuzz-长版本标签"}))
+        for i in range(6):
+            self.write(
+                f"b{i}.cs",
+                "".join(
+                    ("长" * 150 + f" {n}\n") if n % 3 == 0 else f"b{i} line {n}\n"
+                    for n in range(1, 40)
+                ),
+            )
+        files = [
+            {"path": "b0.cs"},
+            {"path": "missing.cs"},
+            {"path": "b1.cs", "max_chars": 20},
+            {"path": "b2.cs", "max_chars": 400},
+            {"path": "b3.cs", "start_line": 2},
+            {"path": "b4.cs", "start_line": 500},
+            {"path": "b5.cs"},
+            {"path": "b0.cs"},
+        ]
+        for cap in (250, 350, 500, 800, 1500, 4000):
+            for max_chars in (80, 300, 1000, 5000, 20000):
+                with self.subTest(cap=cap, max_chars=max_chars):
+                    with patch.object(main, "SEARCH_OUTPUT_CAP", cap):
+                        out = await self.read_tool.call(
+                            None,
+                            source="test",
+                            files=files,
+                            max_chars=max_chars,
+                        )
+                    self.assertLessEqual(len(out), cap, (cap, max_chars))
+                    for line in out.splitlines():
+                        if re.match(r"^\d+: ", line):
+                            self.assertTrue(
+                                line.endswith("行内截断：共 303 字符]")
+                                or len(line) < 200,
+                                line,
+                            )
+
+    async def test_batch_item_cap_failure_does_not_starve_other_items(self):
+        self.write("a.cs", "alpha body line 1\n")
+        self.write("b.cs", "beta body line 1\n")
+        # 第 1 项自身 max_chars 太小（5 字符放不下首行），不影响第 2 项正常返回
+        out = await self.read_tool.call(
+            None,
+            source="test",
+            files=[
+                {"path": "a.cs", "max_chars": 5},
+                {"path": "b.cs"},
+            ],
+            max_chars=500,
+        )
+        self.assertIn("预算不足", out)
+        self.assertIn("beta body line 1", out)
+
+        # 共享/区块预算放不下时归入未返回项并给出续读 start_line，且总输出不超上限
+        big = "x" * 500
+        self.write("c.cs", f"{big}\n{big}\n{big}\n")
+        for cap in range(400, 2500, 37):
+            with patch.object(main, "SEARCH_OUTPUT_CAP", cap):
+                res = await self.read_tool.call(
+                    None,
+                    source="test",
+                    files=[{"path": "c.cs"}, {"path": "b.cs"}],
+                    max_chars=5000,
+                )
+            self.assertLessEqual(len(res), cap)
 
 
 class SymbolToolBudgetTests(unittest.IsolatedAsyncioTestCase):

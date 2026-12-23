@@ -127,7 +127,7 @@ def _stamp(root: str) -> str:
     try:
         with open(os.path.join(root, "version.json"), encoding="utf-8") as f:
             data = json.load(f)
-        text = data.get("versionText") or data.get("version") or ""
+        text = str(data.get("versionText") or data.get("version") or "")[:80]
         return f"[{text}] " if text else ""
     except (OSError, ValueError):
         return ""
@@ -223,6 +223,17 @@ def _strict_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} 必须是整数")
     return value
+
+
+def _cfg_positive_int(value: Any, default: int) -> int:
+    """管理员正整数配置兜底：非整数、布尔或 <=0 时回退默认值，不让配置错误抛异常。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def _clip_line(text: str) -> str:
@@ -654,7 +665,7 @@ def _fit_output(
     offset: int,
     limit: int,
     total_units: int,
-) -> str:
+) -> tuple[str, int]:
     """按顺序完整交付分页单位（绝不切半行），只按实际完整交付的单位推进 next_offset。"""
     wanted = sum(g.units for g in groups)
     shrink_note = "（部分区块已缩上下文或仅保留命中位置以适配输出上限）"
@@ -672,6 +683,9 @@ def _fit_output(
     reserve = len(shrink_note) + max(
         len(normal_suffix), len(cut_hint_max), len(zero_hint) + 1
     )
+    max_head = max(0, SEARCH_OUTPUT_CAP - reserve - 40)
+    if len(head) > max_head:
+        head = (head[:max_head] + "…") if max_head > 1 else ""
     budget_for_body = max(0, SEARCH_OUTPUT_CAP - len(head) - reserve)
 
     out: list[str] = []
@@ -713,7 +727,7 @@ def _fit_output(
     if delivered >= wanted:
         remain = max(0, total_units - offset - delivered)
         head_out = _append_paging(head_out, remain, limit, offset, delivered)
-        return head_out + ("\n" + body if body else "")
+        return head_out + ("\n" + body if body else ""), delivered
 
     next_offset = offset + delivered
     remain = max(0, total_units - next_offset)
@@ -725,7 +739,7 @@ def _fit_output(
             f"翻页用 offset={next_offset} 继续，或用 file_glob 收窄、context_lines 调小、"
             "max_matches 调小后重搜）"
         )
-    return head_out + ("\n" + body if body else "") + tail
+    return head_out + ("\n" + body if body else "") + tail, delivered
 
 
 def _content_groups(
@@ -761,8 +775,9 @@ def _content_groups(
             else:
                 raw_intervals.append([max(1, line1 - ctx_lines), line1 + ctx_lines])
 
-        file_lines: dict[int, str] = {}
+        raw_lines: dict[int, str] = {}
         total_lines = 0
+        read_ok = abs_path is not None
         if abs_path is not None:
             lo = min(a for a, _ in raw_intervals)
             hi = max(b for _, b in raw_intervals)
@@ -771,33 +786,48 @@ def _content_groups(
                     for i, text in enumerate(f, 1):
                         total_lines = i
                         if lo <= i <= hi:
-                            file_lines[i] = _clip_line(text.rstrip())
+                            raw_lines[i] = text.rstrip()
             except OSError:
-                file_lines = {}
+                read_ok = False
 
         intervals = [
             (a, min(b, total_lines)) for a, b in raw_intervals if a <= total_lines
         ]
         covered = {ln for a, b in intervals for ln in ordered_lines if a <= ln <= b}
-        if any(ln not in covered for ln in ordered_lines):
-            failed_rels.add(rel)
-            groups.extend(single_group(rel, ln) for ln in ordered_lines)
+        mismatch = False
+        for ln in ordered_lines:
+            if ln not in raw_lines:
+                mismatch = True
+                break
+            raw_line = raw_lines[ln]
+            expected = line_map[ln]
+            if "[行内截断]" in expected:
+                core = max(expected.split("…"), key=len).rsplit(" [行内截断]", 1)[0]
+                if not core or core not in raw_line:
+                    mismatch = True
+                    break
+            elif raw_line != expected:
+                mismatch = True
+                break
+        if read_ok and covered >= set(ordered_lines) and not mismatch:
+            for a, b in intervals:
+                hit_nos = [ln for ln in ordered_lines if a <= ln <= b]
+                if not hit_nos:
+                    continue
+                lines = [
+                    f"{rel}:{i}: {line_map[i]}"
+                    if i in selected_set
+                    else f"{rel}-{i}- {_clip_line(raw_lines.get(i, ''))}"
+                    for i in range(a, b + 1)
+                ]
+                lines.append("")
+                singles = [f"{rel}:{ln}: {line_map[ln]}" for ln in hit_nos]
+                locators = [f"{rel}:{ln} [仅保留命中位置]" for ln in hit_nos]
+                groups.append(_PageGroup(len(hit_nos), lines, singles, locators))
             continue
 
-        for a, b in intervals:
-            hit_nos = [ln for ln in ordered_lines if a <= ln <= b]
-            if not hit_nos:
-                continue
-            lines = [
-                f"{rel}:{i}: {line_map[i]}"
-                if i in selected_set
-                else f"{rel}-{i}- {file_lines.get(i, '')}"
-                for i in range(a, b + 1)
-            ]
-            lines.append("")
-            singles = [f"{rel}:{ln}: {line_map[ln]}" for ln in hit_nos]
-            locators = [f"{rel}:{ln} [仅保留命中位置]" for ln in hit_nos]
-            groups.append(_PageGroup(len(hit_nos), lines, singles, locators))
+        failed_rels.add(rel)
+        groups.extend(single_group(rel, ln) for ln in ordered_lines)
     return groups, failed_rels
 
 
@@ -932,8 +962,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             )
             if requested_limit < 1:
                 raise ValueError("max_matches 必须是正整数")
-            cap_cfg = cfg.get("max_matches_cap", 100)
-            admin_cap = max(1, int(100 if cap_cfg is None else cap_cfg))
+            admin_cap = _cfg_positive_int(cfg.get("max_matches_cap", 100), 100)
             limit = min(requested_limit, admin_cap, 200)
             cap_note = (
                 f"（max_matches={requested_limit} 按生效上限 {limit} 条/页）"
@@ -971,7 +1000,11 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             "exclude": exclude,
         }
         if search_mode == "exact":
-            return await self._search_exact(**exact)
+            return _limit(
+                await self._search_exact(**exact),
+                SEARCH_OUTPUT_CAP,
+                "输出超限：请缩小检索范围或减小 max_matches 后重试。",
+            )
         if bool(kwargs.get("is_regex", False)):
             return _err(
                 "fts5 只支持字面量子串（trigram 索引），不支持 is_regex=true；"
@@ -980,13 +1013,17 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         reason = self._fts5_degrade_reason(pattern, kwargs)
         if reason is None:
             try:
-                return await self._search_fts5(**exact)
+                return _limit(
+                    await self._search_fts5(**exact),
+                    SEARCH_OUTPUT_CAP,
+                    "输出超限：请缩小检索范围或减小 max_matches 后重试。",
+                )
             except (FtsUnavailable, FtsIndexError) as exc:
                 reason = f"FTS5 索引不可用：{exc}"
         # 降级也要可见：先说明原因，再给出 exact 的完整结果
-        return (
-            f"[fts5 降级] {reason}；已改用 exact 扫描。\n"
-            + await self._search_exact(**exact)
+        return await self._search_exact(
+            **exact,
+            extra_head=f"[fts5 降级] {str(reason)[:200]}；已改用 exact 扫描。\n",
         )
 
     async def _search_exact(
@@ -1006,6 +1043,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         ctx_lines: int,
         globs: list[str],
         exclude: list[str],
+        extra_head: str = "",
     ) -> str:
         # 收集每个文件的命中行号（含行文本），扫描由文件数/时限双封顶
         matches: dict[str, dict[int, str]] = {}
@@ -1090,7 +1128,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             f"self_search: {src} mode={mode} pattern={pattern!r} "
             f"total={total} scanned={scanned} incomplete={incomplete}"
         )
-        head = f"{_stamp(root)}[{src}] {mode} 模式"
+        head = f"{extra_head}{_stamp(root)}[{src}] {mode} 模式"
         sorted_rels = sorted(order)
         if mode == "files":
             # files 按 frecency 排序（同分保持路径字典序）；只在首页记访问，避免翻页间重排。
@@ -1103,8 +1141,6 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             head += f"，命中文件 {len(ranked)} 个"
             if self.plugin_ref and self.plugin_ref.kv_ready:
                 head += "（按访问频率排序）"
-            if offset == 0:
-                self._bump(src, page_rels)
             total_units = len(ranked)
         elif mode == "count":
             entries = [
@@ -1154,10 +1190,13 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
         if mode == "content":
             groups, failed_rels = _content_groups(root, page_hits, matches, ctx_lines)
             if failed_rels:
-                head += "（部分文件上下文重读失败，已保留命中行，结果可能不全）"
+                head += "（部分文件上下文重读失败或内容已变更，已仅保留命中行，结果可能不全）"
         else:
             groups = [_PageGroup(1, [e], [e], [e]) for e in entries]
-        return _fit_output(head, groups, offset, limit, total_units)
+        text, delivered = _fit_output(head, groups, offset, limit, total_units)
+        if mode == "files" and offset == 0:
+            self._bump(src, page_rels[:delivered])
+        return text
 
     def _correction_feedback(
         self,
@@ -1293,8 +1332,6 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             page = order[offset : offset + limit]
             entries = [f"{rel}{self._frecency_tag(src, rel)}" for rel in page]
             head += f"，索引命中文件 {len(order)} 个（按 bm25 相关性排序）"
-            if offset == 0:
-                self._bump(src, page)
             total_units = len(order)
             has_source = bool(scan.candidates)
         elif mode == "count":
@@ -1360,10 +1397,13 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                 root, page_hits, scan.matches, ctx_lines
             )
             if failed_rels:
-                head += "（部分文件上下文重读失败，已保留命中行，结果可能不全）"
+                head += "（部分文件上下文重读失败或内容已变更，已仅保留命中行，结果可能不全）"
         else:
             groups = [_PageGroup(1, [e], [e], [e]) for e in entries]
-        return _fit_output(head, groups, offset, limit, total_units)
+        text, delivered = _fit_output(head, groups, offset, limit, total_units)
+        if mode == "files" and offset == 0:
+            self._bump(src, page[:delivered])
+        return text
 
     def _fts_scan(
         self,
@@ -1662,7 +1702,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 )
             except ValueError as exc:
                 return _err(str(exc))
-            cfg_chars = int(cfg.get("max_read_chars", 32000) or 32000)
+            cfg_chars = _cfg_positive_int(cfg.get("max_read_chars", 32000), 32000)
             budget_cap = min(top_chars, cfg_chars)
             if budget_cap <= 0:
                 return _err("max_chars 必须是正整数。")
@@ -1690,7 +1730,11 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                     pending.append(f"#{j} {rel_j}（续读 start_line={s_val}）")
                 return pending
 
-            def footer_text(unret: list[str], extra_failed: list[str]) -> str:
+            def footer_text(
+                unret: list[str],
+                extra_failed: list[str],
+                force_partial: bool = False,
+            ) -> str:
                 all_failed = failed + extra_failed
                 parts: list[str] = []
                 if all_failed:
@@ -1703,7 +1747,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                     parts.append(
                         "未返回项（共享预算或输出上限不足）：" + "、".join(unret)
                     )
-                if truncated or unret or all_failed:
+                if truncated or force_partial or unret or all_failed:
                     parts.append(
                         "Partial：有文件未显示完整，按各文件提示的 start_line 续读"
                     )
@@ -1711,21 +1755,21 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
 
             for idx, entry in enumerate(files, 1):
                 rest_un = rest_unreturned(idx + 1)
-                block_budget = max(
-                    0,
-                    SEARCH_OUTPUT_CAP
-                    - len(prefix)
-                    - sum(len(b) + 1 for b in blocks)
-                    - len(footer_text(rest_un, []))
-                    - 80,
+                cur_un = rest_unreturned(idx)
+                worst_footer = max(
+                    len(footer_text(rest_un, [cur_un[0]], True)),
+                    len(footer_text(cur_un, [], True)),
                 )
-                if remaining_shared <= 0 or block_budget <= 0:
-                    unreturned.extend(rest_unreturned(idx))
+                used_blocks = sum(len(b) + 1 for b in blocks)
+                item_budget = (
+                    SEARCH_OUTPUT_CAP - len(prefix) - used_blocks - worst_footer - 32
+                )
+                if remaining_shared <= 0 or item_budget <= 0:
+                    unreturned.extend(cur_un)
                     break
 
-                item = self._read_entry(
-                    root, entry, min(remaining_shared, block_budget)
-                )
+                eff_cap = min(remaining_shared, item_budget)
+                item = self._read_entry(root, entry, eff_cap)
                 if item.error and "max_chars 预算不足" in item.head:
                     raw_item_max = entry.get("max_chars")
                     own_cap = (
@@ -1734,8 +1778,8 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                         and not isinstance(raw_item_max, bool)
                         else None
                     )
-                    if own_cap is None or own_cap > remaining_shared:
-                        unreturned.extend(rest_unreturned(idx))
+                    if own_cap is None or own_cap > eff_cap:
+                        unreturned.extend(cur_un)
                         break
                 tag = "，未完可续读" if item.more else ""
                 block = f"[{idx}/{total_items}] {item.head}{tag}"
@@ -1751,7 +1795,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                     + footer_text(rest_un, extra_failed)
                 )
                 if len(candidate) > SEARCH_OUTPUT_CAP:
-                    unreturned.extend(rest_unreturned(idx))
+                    unreturned.extend(cur_un)
                     break
                 blocks.append(block)
                 remaining_shared -= item.body_chars
@@ -1761,7 +1805,12 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
 
             tail = footer_text(unreturned, [])
             body_joined = "\n".join(blocks)
-            return prefix + ("\n" + body_joined if body_joined else "") + tail
+            text = prefix + ("\n" + body_joined if body_joined else "") + tail
+            return _limit(
+                text,
+                SEARCH_OUTPUT_CAP,
+                "输出超限：调小各文件的 max_chars，或拆分 files 后分批读取。",
+            )
 
         rel = str(kwargs.get("path", "") or "").strip()
         if not rel:
@@ -1776,7 +1825,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             return _err(str(exc))
         if top_chars <= 0:
             return _err("max_chars 必须是正整数。")
-        cfg_chars = int(cfg.get("max_read_chars", 32000) or 32000)
+        cfg_chars = _cfg_positive_int(cfg.get("max_read_chars", 32000), 32000)
         item = self._read_entry(
             root,
             {
@@ -1804,6 +1853,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             return _ReadItem(rel, f"{rel}: 路径越界或非法", "", False, True)
         if not os.path.isfile(abs_path):
             return _ReadItem(rel, f"{rel}: 文件不存在", "", False, True)
+        param_err = ""
         try:
             item_max = entry.get("max_chars")
             max_chars = (
@@ -1824,7 +1874,7 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
                 if end_val == 0:
                     raise ValueError("end_line 不能为 0（最后一行请用 -1）")
         except ValueError as exc:
-            return _ReadItem(rel, f"{rel}: {exc}", "", False, True)
+            param_err = str(exc)
 
         try:
             with open(abs_path, encoding="utf-8", errors="replace") as f:
@@ -1834,6 +1884,10 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
             return _ReadItem(rel, f"{rel}: 读取失败（{reason}）", "", False, True)
 
         total = len(lines)
+        if param_err:
+            return _ReadItem(
+                rel, f"{rel}: {param_err}（共 {total} 行）", "", False, True
+            )
         if total == 0:
             return _ReadItem(rel, f"{rel}（空文件，共 0 行）", "", False)
         if start > total:
@@ -1904,7 +1958,10 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
 
         nxt = end + 1
         if bounded:
-            body += f"\n（请求区间未显示完整，续读：start_line={nxt}&end_line={stop}）"
+            end_hint = raw_end if cross_eof else stop
+            body += (
+                f"\n（请求区间未显示完整，续读：start_line={nxt}&end_line={end_hint}）"
+            )
             return _ReadItem(rel, rel, body, True, body_chars=used)
         left_lines = stop - end
         left_chars = sum(len(x) for x in lines[end:stop])
