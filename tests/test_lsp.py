@@ -7,12 +7,13 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO.parent))
 astrbot_api = types.ModuleType("astrbot.api")
-astrbot_api.logger = logging.getLogger("test-lsp")
+vars(astrbot_api)["logger"] = logging.getLogger("test-lsp")
 sys.modules["astrbot.api"] = astrbot_api
 from astrbot_plugin_self_file_search import lsp  # noqa: E402
 
@@ -48,21 +49,25 @@ class FakeProcess:
         self.returncode = returncode
         self._transport = FakeTransport()
         self.killed = False
+        self.wait = AsyncMock(return_value=0)
+
+    def attach(self, client: lsp.LSPClient) -> None:
+        client.proc = cast(asyncio.subprocess.Process, self)
 
     def kill(self):
         self.killed = True
 
-
-def decode_frames(data):
-    messages = []
-    while data:
-        header, separator, rest = data.partition(b"\r\n\r\n")
-        if not separator:
-            break
-        length = int(header.split(b"Content-Length: ", 1)[1].split(b"\r\n", 1)[0])
-        messages.append(json.loads(rest[:length].decode("utf-8")))
-        data = rest[length:]
-    return messages
+    def messages(self):
+        data = bytes(self.stdin.data)
+        messages = []
+        while data:
+            header, separator, rest = data.partition(b"\r\n\r\n")
+            if not separator:
+                break
+            length = int(header.split(b"Content-Length: ", 1)[1].split(b"\r\n", 1)[0])
+            messages.append(json.loads(rest[:length].decode("utf-8")))
+            data = rest[length:]
+        return messages
 
 
 class ProjectDetectionTests(unittest.TestCase):
@@ -86,6 +91,18 @@ class ProjectDetectionTests(unittest.TestCase):
             ["roslyn-language-server", "--stdio", "--autoLoadProjects"],
         )
         self.assertEqual(lsp.LSP_CANDIDATES["cs"][1], ["csharp-ls"])
+
+    def test_workspace_uri_encodes_local_path_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "项目 #100%"
+            root.mkdir()
+            client = lsp.LSPClient(str(root), "py", ["basedpyright-langserver"])
+            params = client._initialize_params()
+            uri = params["rootUri"]
+            self.assertRegex(uri, r"^file:///[^/]")
+            self.assertTrue(uri.endswith("%E9%A1%B9%E7%9B%AE%20%23100%25"), uri)
+            self.assertEqual(params["workspaceFolders"][0]["uri"], uri)
+            self.assertEqual(lsp.uri_to_path(uri), os.path.realpath(root))
 
     @unittest.skipUnless(os.name == "nt", "Windows drive URI regression")
     def test_roslyn_lowercase_encoded_drive_uri_is_normalized(self):
@@ -115,12 +132,12 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
         reader.feed_eof()
         proc = FakeProcess(stdout=reader)
         client = self.make_client()
-        client.proc = proc
+        proc.attach(client)
 
         result = await client._request("test", {})
 
         self.assertEqual(result, {"ok": True})
-        self.assertEqual(len(decode_frames(bytes(proc.stdin.data))), 1)
+        self.assertEqual(len(proc.messages()), 1)
 
     async def test_error_response_raises_server_message(self):
         reader = asyncio.StreamReader()
@@ -131,7 +148,7 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
         )
         reader.feed_eof()
         client = self.make_client()
-        client.proc = FakeProcess(stdout=reader)
+        FakeProcess(stdout=reader).attach(client)
 
         with self.assertRaisesRegex(RuntimeError, "test: broken"):
             await client._request("test", {})
@@ -143,7 +160,7 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
 
         proc = FakeProcess(stdout=EofStream(), returncode=3762504530)
         client = self.make_client()
-        client.proc = proc
+        proc.attach(client)
         client._stderr.extend(b"System.Exception: no project files found")
 
         with self.assertRaises(RuntimeError) as caught:
@@ -164,7 +181,7 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
 
         proc.stdout = EofStream()
         client = self.make_client()
-        client.proc = proc
+        proc.attach(client)
         client._stderr.extend(b"System.Exception: read failed")
 
         with self.assertRaisesRegex(RuntimeError, "read failed"):
@@ -178,7 +195,7 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
                 return next(chunks)
 
         client = self.make_client()
-        client.proc = FakeProcess(stderr=Stderr())
+        FakeProcess(stderr=Stderr()).attach(client)
 
         await client._drain_stderr()
 
@@ -187,9 +204,8 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_graceful_stop_uses_protocol_and_closes_transport(self):
         proc = FakeProcess()
-        proc.wait = AsyncMock(return_value=0)
         client = self.make_client()
-        client.proc = proc
+        proc.attach(client)
         client._request = AsyncMock(return_value=None)
         client._notify = AsyncMock()
 
@@ -205,7 +221,7 @@ class LspClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_dead_process_is_closed_without_protocol_writes(self):
         proc = FakeProcess(returncode=1)
         client = self.make_client()
-        client.proc = proc
+        proc.attach(client)
 
         await client.stop()
 
@@ -325,12 +341,12 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
             ["csharp-ls"],
             initialization={"csharp": {"solution": "Elin.csproj"}},
         )
-        client.proc = proc
+        proc.attach(client)
 
         result = await client._request("workspace/symbol", {"query": "Quest"})
 
         self.assertEqual(result, ["ok"])
-        messages = decode_frames(bytes(proc.stdin.data))
+        messages = proc.messages()
         response = next(message for message in messages if message.get("id") == 99)
         self.assertEqual(response["id"], 99)
         self.assertEqual(response["result"], [{"solution": "Elin.csproj"}, None])
@@ -338,7 +354,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_server_request_gets_method_not_found(self):
         proc = FakeProcess()
         client = lsp.LSPClient("/tmp", "cs", ["csharp-ls"])
-        client.proc = proc
+        proc.attach(client)
 
         await client._handle_server_request(
             {
@@ -349,7 +365,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        response = decode_frames(bytes(proc.stdin.data))[0]
+        response = proc.messages()[0]
         self.assertEqual(response["error"]["code"], -32601)
 
     async def test_symbols_open_reference_file_before_workspace_query(self):
@@ -361,7 +377,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         client._ensure_open.assert_awaited_once_with("/tmp/Quest.cs")
         client._request.assert_awaited_once()
-        call = client._request.await_args
+        call = client._request.await_args_list[0]
         self.assertEqual(call.args, ("workspace/symbol", {"query": "Quest"}))
         self.assertGreater(call.kwargs["timeout"], 0)
         # deadline 与当前时间两次浮点运算的舍入可能产生不足 1e-9 秒的超调
@@ -385,7 +401,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
 
             async def start(client):
                 start_calls.append(client)
-                client.proc = FakeProcess()
+                FakeProcess().attach(client)
                 client.stop = AsyncMock()
                 clients.append(client)
                 start_entered.set()
@@ -420,7 +436,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_reaper_skips_active_symbols_and_reaps_after_completion(self):
         manager = lsp.LSPManager(idle_minutes=1)
         client = lsp.LSPClient("/tmp", "cs", ["roslyn-language-server"])
-        client.proc = FakeProcess()
+        FakeProcess().attach(client)
         client.workspace_ready = False
         key = ("/tmp", "roslyn-language-server")
         manager._clients[key] = client
@@ -428,7 +444,7 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
         ready_waiting = asyncio.Event()
         release = asyncio.get_running_loop().create_future()
 
-        async def wait_workspace_ready(_deadline):
+        async def wait_workspace_ready(deadline: float):
             ready_waiting.set()
             await release
             client.workspace_ready = True
@@ -511,9 +527,9 @@ class ServerAdapterTests(unittest.IsolatedAsyncioTestCase):
         ):
             await lsp._kill_process_tree(proc)
 
-        self.assertEqual(
-            spawn.await_args.args[:5], ("taskkill", "/pid", "123", "/T", "/F")
-        )
+        spawn.assert_awaited_once()
+        call = spawn.await_args_list[0]
+        self.assertEqual(call.args[:5], ("taskkill", "/pid", "123", "/T", "/F"))
         proc.kill.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows batch launch regression")
@@ -538,7 +554,7 @@ class RoslynReadinessTests(unittest.IsolatedAsyncioTestCase):
         if eof:
             reader.feed_eof()
         client = lsp.LSPClient("/tmp", "cs", [server])
-        client.proc = FakeProcess(stdout=reader)
+        FakeProcess(stdout=reader).attach(client)
         return client, reader
 
     def reply(self, number, result):
@@ -547,10 +563,16 @@ class RoslynReadinessTests(unittest.IsolatedAsyncioTestCase):
     def ready(self):
         return {"jsonrpc": "2.0", "method": "workspace/projectInitializationComplete"}
 
+    def sent_messages(self, client: lsp.LSPClient):
+        proc = client.proc
+        if not isinstance(proc, FakeProcess):
+            self.fail("测试客户端没有绑定模拟进程")
+        return proc.messages()
+
     def requests(self, client):
         return [
             message
-            for message in decode_frames(bytes(client.proc.stdin.data))
+            for message in self.sent_messages(client)
             if message.get("method") == "workspace/symbol"
         ]
 
@@ -587,7 +609,7 @@ class RoslynReadinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.requests(client)), 2)
         self.assertIn(
             {"jsonrpc": "2.0", "id": "config", "result": [None]},
-            decode_frames(bytes(client.proc.stdin.data)),
+            self.sent_messages(client),
         )
         client._ensure_open.assert_awaited_once_with("/tmp/Quest.cs")
 
@@ -664,7 +686,7 @@ class RoslynReadinessTests(unittest.IsolatedAsyncioTestCase):
         split = max(1, len(body) // 2)
         observed = ObservedReader(reader)
         client = lsp.LSPClient("/tmp", "cs", ["roslyn-language-server"])
-        client.proc = FakeProcess(stdout=observed)
+        FakeProcess(stdout=observed).attach(client)
         reader.feed_data(header + separator + body[:split])
 
         waiting = asyncio.create_task(
@@ -728,14 +750,13 @@ class RoslynReadinessTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             manager = lsp.LSPManager()
             proc = FakeProcess()
-            proc.wait = AsyncMock(return_value=0)
             start_entered = asyncio.Event()
             start_gate = asyncio.get_running_loop().create_future()
             clients = []
 
             async def start(client):
                 clients.append(client)
-                client.proc = proc
+                proc.attach(client)
                 client._request = AsyncMock(side_effect=RuntimeError("not initialized"))
                 start_entered.set()
                 await start_gate

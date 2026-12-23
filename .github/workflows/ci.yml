@@ -113,3 +113,14 @@ jobs:
                   raise SystemExit(f"_conf_schema.json 条目 {key} 缺少 type 字段。")
           print(f"_conf_schema.json OK: {len(schema)} 个配置项")
           PY
+
+      - name: Set up Python for AstrBot type imports
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run BasedPyright
+        run: |
+          python -m pip install basedpyright==1.39.9 pydantic==2.14.4 mcp==1.30.0
+          python -m pip install --no-deps astrbot==4.30.5
+          basedpyright

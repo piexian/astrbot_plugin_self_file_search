@@ -44,6 +44,8 @@ https://github.com/piexian/astrbot_plugin_self_file_search
 
 ### LSP 语义级（需要环境里有对应语言服务器）
 
+如果要用 BasedPyright 查询 Python 符号，请在 AstrBot 运行环境中安装 BasedPyright，并在 `lsp_servers` 中添加 `py|basedpyright-langserver --stdio`。
+
 C# 默认优先 `roslyn-language-server --stdio --autoLoadProjects`，未安装时回退 `csharp-ls`。两者都需要数据源内至少一个 `.sln`、`.csproj` 或 `.fsproj` 文件。插件不自动安装服务器；服务器可能按自身机制生成索引或缓存。
 
 Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重查一次，初始化与查询共用 90 秒预算；超时后保留初始化供后续调用复用，活动查询不参与空闲回收。
@@ -106,6 +108,16 @@ Roslyn `self_symbols` 对发起时未就绪的首次空结果等待就绪后重�
 | `lsp_servers` | list | `[]` | 覆盖探测表，每项 `扩展名\|命令行`（如 `cs\|csharp-ls`） |
 | `lsp_initialization` | list | `[]` | 初始化参数，每项 `服务器或扩展名\|JSON 对象`，同时用于响应 `workspace/configuration` |
 | `frecency_enabled` | bool | `true` | `self_search` 的 files 模式按访问频率排序（数据存 AstrBot 插件 KV，不写本地文件） |
+
+## 类型检查
+
+在独立的 Python 3.12 虚拟环境中，从仓库根目录运行以下命令。AstrBot 4.30.5 仅用于解析类型。BasedPyright 使用 `basic` 模式，按 Python 3.10 检查插件源码和 `tests/`。
+
+```bash
+python -m pip install basedpyright==1.39.9 pydantic==2.14.4 mcp==1.30.0
+python -m pip install --no-deps astrbot==4.30.5
+basedpyright
+```
 
 ## 项目结构
 

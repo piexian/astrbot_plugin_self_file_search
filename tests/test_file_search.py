@@ -13,12 +13,13 @@ from unittest.mock import AsyncMock, patch
 
 
 def _install_import_stubs():
-    pydantic = types.ModuleType("pydantic")
-    pydantic.Field = lambda *, default_factory: dataclasses.field(
-        default_factory=default_factory
-    )
-    pydantic_dataclasses = types.ModuleType("pydantic.dataclasses")
-    pydantic_dataclasses.dataclass = dataclasses.dataclass
+    def install(name: str, **attrs: object) -> None:
+        stub = types.ModuleType(name)
+        vars(stub).update(attrs)
+        sys.modules[name] = stub
+
+    def field(*, default_factory):
+        return dataclasses.field(default_factory=default_factory)
 
     class FunctionTool:
         def __class_getitem__(cls, _item):
@@ -31,33 +32,23 @@ def _install_import_stubs():
     class Star:
         pass
 
-    modules = {
-        "pydantic": pydantic,
-        "pydantic.dataclasses": pydantic_dataclasses,
-        "astrbot": types.ModuleType("astrbot"),
-        "astrbot.api": types.ModuleType("astrbot.api"),
-        "astrbot.core": types.ModuleType("astrbot.core"),
-        "astrbot.core.agent": types.ModuleType("astrbot.core.agent"),
-        "astrbot.core.agent.run_context": types.ModuleType(
-            "astrbot.core.agent.run_context"
-        ),
-        "astrbot.core.agent.tool": types.ModuleType("astrbot.core.agent.tool"),
-        "astrbot.core.astr_agent_context": types.ModuleType(
-            "astrbot.core.astr_agent_context"
-        ),
-    }
-    modules["astrbot.api"].AstrBotConfig = dict
-    modules["astrbot.api"].logger = logging.getLogger("test")
-    modules["astrbot.api"].star = types.SimpleNamespace(
-        Star=Star, Context=type("Context", (), {})
+    install("pydantic", Field=field)
+    install("pydantic.dataclasses", dataclass=dataclasses.dataclass)
+    install("astrbot")
+    install(
+        "astrbot.api",
+        AstrBotConfig=dict,
+        logger=logging.getLogger("test"),
+        star=types.SimpleNamespace(Star=Star, Context=type("Context", (), {})),
     )
-    modules["astrbot.core.agent.run_context"].ContextWrapper = ContextWrapper
-    modules["astrbot.core.agent.tool"].FunctionTool = FunctionTool
-    modules["astrbot.core.agent.tool"].ToolExecResult = object
-    modules["astrbot.core.astr_agent_context"].AstrAgentContext = type(
-        "AstrAgentContext", (), {}
+    install("astrbot.core")
+    install("astrbot.core.agent")
+    install("astrbot.core.agent.run_context", ContextWrapper=ContextWrapper)
+    install("astrbot.core.agent.tool", FunctionTool=FunctionTool)
+    install(
+        "astrbot.core.astr_agent_context",
+        AstrAgentContext=type("AstrAgentContext", (), {}),
     )
-    sys.modules.update(modules)
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -73,6 +64,13 @@ class Plugin:
             "include_astrbot": False,
         }
         self.kv_ready = False
+        self.kv: dict = {}
+        self._kv_tasks: set[asyncio.Task] = set()
+        self._lsp_ext_cache: dict[str, str | None] = {}
+        self.search_index_path: str | None = None
+
+    async def _save_kv(self, src: str, data: dict) -> None:
+        pass
 
 
 class FileSearchTests(unittest.IsolatedAsyncioTestCase):
@@ -262,7 +260,8 @@ class FileSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("复杂正则未执行安全候选预检", result)
                 self.assertNotIn("[候选预览", result)
                 plan = main._search_correction_plan(pattern, False)
-                self.assertIsNotNone(plan)
+                if plan is None:
+                    self.fail(f"缺少搜索纠错提示：{pattern}")
                 self.assertFalse(plan.preview_regexes)
 
     async def test_escaped_pipe_and_literal_candidate_are_split_safely(self):
@@ -835,12 +834,6 @@ class SearchPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.kv = {
             "frecency:test": {"f2.cs": {"s": 10.0, "t": main._now_hours()}}
         }
-        self.plugin._kv_tasks = set()
-
-        async def fake_save(*_args):
-            return None
-
-        self.plugin._save_kv = fake_save
 
         pages = []
         for offset in (0, 2, 4):
@@ -1214,6 +1207,8 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         path = self.root / "v.cs"
         self.write("v.cs", "before\nneedle\nafter\n")
         _, version = main._read_lines(str(path))
+        if version is None:
+            self.fail("首次扫描没有返回文件版本")
         args = (
             str(self.root),
             [("v.cs", 2)],
@@ -1237,6 +1232,8 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.write("sparse.cs", "hit\n" + "gap\n" * 99998 + "hit\n")
         version = main._file_version(path)
         context = main._read_context(path, [[1, 3], [99998, 100002]], version)
+        if context is None:
+            self.fail("稀疏命中的上下文读取失败")
         self.assertEqual(list(context), [1, 2, 3, 99998, 99999, 100000])
         result = await self.search_tool.call(
             None, source="test", pattern="hit", context_lines=2
@@ -1256,7 +1253,8 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             max_chars=45,
         )
         m = re.search(r"start_line=(\d+)&end_line=(\d+)", first)
-        self.assertIsNotNone(m, first)
+        if m is None:
+            self.fail(first)
         self.assertEqual(int(m.group(2)), 500)
         second = await self.read_tool.call(
             None,
@@ -1382,13 +1380,7 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(plain), 16000)
 
     async def test_files_mode_bumps_only_delivered_items_exact_and_fts5(self):
-        async def fake_save(*_args):
-            return None
-
         self.plugin.kv_ready = True
-        self.plugin.kv = {}
-        self.plugin._kv_tasks = set()
-        self.plugin._save_kv = fake_save
         for i in range(40):
             self.write(f"f{i:02d}.cs", f"needle {i}\n")
         with patch.object(main, "SEARCH_OUTPUT_CAP", 300):
@@ -1501,7 +1493,6 @@ class SymbolToolBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(temporary.name)
         (self.root / "Quest.cs").write_text("class Quest {}\n", encoding="utf-8")
         plugin = Plugin(self.root)
-        plugin._lsp_ext_cache = {}
         self.tool = main.SelfSymbolsTool(plugin_ref=plugin)
 
     async def test_initialization_and_query_share_one_budget(self):
