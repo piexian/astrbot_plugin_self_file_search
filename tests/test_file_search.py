@@ -907,8 +907,10 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name) / "source"
+        self.root.mkdir()
         self.plugin = Plugin(self.root)
+        self.plugin.search_index_path = temporary.name
         self.search = main.SelfSearchTool(plugin_ref=self.plugin)
         self.read_tool = main.SelfReadTool(plugin_ref=self.plugin)
 
@@ -945,19 +947,14 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
 
         # FTS5 与降级路径同样按生效值分页
         self.plugin.config["max_matches_cap"] = 5
-        plugin_with_idx = types.SimpleNamespace(
-            config=self.plugin.config,
-            kv_ready=False,
-            search_index_path=str(self.root / "idx"),
-        )
-        fts_tool = main.SelfSearchTool(plugin_ref=plugin_with_idx)
-        fts = await fts_tool.call(
+        fts = await self.search.call(
             None, source="test", pattern="needle", search_mode="fts5"
         )
+        self.assertIn("fts5 content 模式", fts)
         self.assertEqual(len(self.hit_positions(fts)), 5)
 
         # FTS5 因 case_sensitive=true 降级 exact 也按生效上限分页
-        degraded = await fts_tool.call(
+        degraded = await self.search.call(
             None,
             source="test",
             pattern="needle",
@@ -966,14 +963,15 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("[fts5 降级]", degraded)
         self.assertEqual(len(self.hit_positions(degraded)), 5)
-        degraded2 = await fts_tool.call(
+        filtered = await self.search.call(
             None,
             source="test",
             pattern="needle",
             search_mode="fts5",
             file_glob="*.cs",
         )
-        self.assertEqual(len(self.hit_positions(degraded2)), 5)
+        self.assertIn("fts5 content 模式", filtered)
+        self.assertEqual(len(self.hit_positions(filtered)), 5)
 
     async def test_batch_shared_budget_per_item_cap_and_unreturned_items(self):
         for i in range(1, 5):
@@ -1052,25 +1050,50 @@ class ConfigAndLineBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.write("long.json", line + "\n")
         for mode in ("exact", "fts5"):
             with self.subTest(mode=mode):
-                p = (
-                    types.SimpleNamespace(
-                        config=self.plugin.config,
-                        kv_ready=False,
-                        search_index_path=str(self.root / "idx_long"),
-                    )
-                    if mode == "fts5"
-                    else self.plugin
-                )
-                tool = main.SelfSearchTool(plugin_ref=p)
-                result = await tool.call(
+                result = await self.search.call(
                     None,
                     source="test",
                     pattern="targetSymbol",
                     search_mode=mode,
                 )
+                self.assertNotIn("[fts5 降级]", result)
                 self.assertIn("targetSymbol", result)
                 self.assertIn("行内截断", result)
                 self.assertIn("…", result)
+
+    async def test_regex_and_correction_preserve_match_before_trailing_whitespace(self):
+        self.write("long.txt", "x" * 500 + "targetSymbol   \n")
+        for pattern, regex in (
+            (r"targetSymbol\s+$", True),
+            ("other|targetSymbol", False),
+        ):
+            with self.subTest(pattern=pattern):
+                out = await self.search.call(
+                    None, source="test", pattern=pattern, is_regex=regex
+                )
+                self.assertIn("long.txt:1: …", out)
+                self.assertIn("targetSymbol   ", out)
+                self.assertIn("行内截断", out)
+                if not regex:
+                    self.assertIn("候选预览", out)
+
+    async def test_fts_fallback_keeps_paging_and_limits_empty_results(self):
+        self.write("long.txt", ("xy" + "x" * 320 + "\n") * 100)
+        args = dict(source="test", pattern="xy", search_mode="fts5", max_matches=100)
+        out = await self.search.call(None, **args)
+        self.assertTrue(out.startswith("[fts5 降级]"))
+        self.assertLessEqual(len(out), 16000)
+        hits = self.hit_positions(out)
+        self.assertTrue(hits)
+        self.assertIn(f"offset={len(hits)} 继续", out)
+        resumed = await self.search.call(None, offset=len(hits), **args)
+        self.assertEqual(self.hit_positions(resumed)[0], ("long.txt", len(hits) + 1))
+
+        args["source"] = "s" * 20000
+        self.plugin.config["sources"][0]["name"] = args["source"]
+        empty = await self.search.call(None, file_glob="missing", **args)
+        self.assertTrue(empty.startswith("[fts5 降级]"))
+        self.assertLessEqual(len(empty), 16000)
 
     async def test_read_long_line_and_utf8_mark_inline_truncation(self):
         raw = "中文字符" * 100  # 400 个字符，UTF-8 多字节
@@ -1128,8 +1151,10 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name) / "source"
+        self.root.mkdir()
         self.plugin = Plugin(self.root)
+        self.plugin.search_index_path = temporary.name
         self.read_tool = main.SelfReadTool(plugin_ref=self.plugin)
         self.search_tool = main.SelfSearchTool(plugin_ref=self.plugin)
 
@@ -1303,6 +1328,7 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     mode=mode,
                     max_matches=50,
                 )
+                self.assertNotIn("[fts5 降级]", out)
                 self.assertLessEqual(len(out), 16000, (search_mode, mode))
         for read_out in (
             await self.read_tool.call(
@@ -1348,16 +1374,8 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
 
         # FTS5 files 模式同样只给真实交付的条目记访问
         self.plugin.kv = {}
-        idx_plugin = types.SimpleNamespace(
-            config=self.plugin.config,
-            kv_ready=True,
-            kv=self.plugin.kv,
-            _kv_tasks=set(),
-            _save_kv=fake_save,
-            search_index_path=str(self.root / "idx_review"),
-        )
-        with patch.object(main, "SEARCH_OUTPUT_CAP", 600):
-            out_fts = await main.SelfSearchTool(plugin_ref=idx_plugin).call(
+        with patch.object(main, "SEARCH_OUTPUT_CAP", 300):
+            out_fts = await self.search_tool.call(
                 None,
                 source="test",
                 pattern="needle",
@@ -1365,10 +1383,12 @@ class ReviewEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 search_mode="fts5",
                 max_matches=40,
             )
-        self.assertTrue(out_fts, out_fts)
-        bucket_fts = idx_plugin.kv.get("frecency:test") or {}
+        bucket_fts = self.plugin.kv.get("frecency:test") or {}
         bumped_fts = {k for k, v in bucket_fts.items() if v["s"] > 0}
         shown_fts = {m + ".cs" for m in re.findall(r"(?m)^([^\s（]+)\.cs", out_fts)}
+        self.assertIn("fts5 files 模式", out_fts)
+        self.assertTrue(shown_fts)
+        self.assertLess(len(shown_fts), 40)
         self.assertEqual(bumped_fts, shown_fts)
 
     async def test_batch_budget_fuzz_never_exceeds_cap_and_keeps_resume(self):

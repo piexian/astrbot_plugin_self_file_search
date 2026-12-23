@@ -243,12 +243,11 @@ def _clip_line(text: str) -> str:
     return text[:MAX_LINE_CHARS] + f"… [行内截断：共 {len(text)} 字符]"
 
 
-def _clip_match_line(text: str, rx: Any | None) -> str:
-    """长命中行优先保留命中附近内容（行首前留 40 字符），超出部分标 [行内截断]。"""
+def _clip_match_line(line: str, anchor: int) -> str:
+    """按原始匹配位置截取长行，保留命中前的 40 个字符。"""
+    text = line.rstrip("\r\n")
     if len(text) <= MAX_LINE_CHARS:
         return text
-    match = rx.search(text) if rx is not None else None
-    anchor = match.start() if match else 0
     marker = " [行内截断]"
     avail = max(40, MAX_LINE_CHARS - len(marker) - 2)
     start = max(0, min(anchor - 40, len(text) - avail))
@@ -771,7 +770,7 @@ def _read_context(
             for i, line in enumerate(f, 1):
                 if i < start:
                     continue
-                context[i] = _clip_line(line.rstrip())
+                context[i] = _clip_line(line.rstrip("\r\n"))
                 if i == end:
                     index += 1
                     if index == len(intervals):
@@ -1006,32 +1005,22 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
             "globs": globs,
             "exclude": exclude,
         }
-        if search_mode == "exact":
-            return _limit(
-                await self._search_exact(**exact),
-                SEARCH_OUTPUT_CAP,
-                "输出超限：请缩小检索范围或减小 max_matches 后重试。",
-            )
-        if bool(kwargs.get("is_regex", False)):
+        if search_mode == "fts5" and exact["is_regex"]:
             return _err(
                 "fts5 只支持字面量子串（trigram 索引），不支持 is_regex=true；"
                 "请改用 search_mode=exact。"
             )
-        reason = self._fts5_degrade_reason(pattern, kwargs)
-        if reason is None:
-            try:
-                return _limit(
-                    await self._search_fts5(**exact),
-                    SEARCH_OUTPUT_CAP,
-                    "输出超限：请缩小检索范围或减小 max_matches 后重试。",
-                )
-            except (FtsUnavailable, FtsIndexError) as exc:
-                reason = f"FTS5 索引不可用：{exc}"
-        # 降级也要可见：先说明原因，再给出 exact 的完整结果
-        return await self._search_exact(
-            **exact,
-            extra_head=f"[fts5 降级] {str(reason)[:200]}；已改用 exact 扫描。\n",
-        )
+        hint = "输出超限：请缩小检索范围或减小 max_matches 后重试。"
+        if search_mode == "fts5":
+            reason = self._fts5_degrade_reason(pattern, kwargs)
+            if reason is None:
+                try:
+                    result = await self._search_fts5(**exact)
+                    return _limit(result, SEARCH_OUTPUT_CAP, hint)
+                except (FtsUnavailable, FtsIndexError) as exc:
+                    reason = f"FTS5 索引不可用：{exc}"
+            exact["extra_head"] = f"[fts5 降级] {reason[:200]}；已改用 exact 扫描。\n"
+        return _limit(await self._search_exact(**exact), SEARCH_OUTPUT_CAP, hint)
 
     async def _search_exact(
         self,
@@ -1095,12 +1084,13 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                         incomplete = True
                         continue
                     for i, line in enumerate(lines, 1):
-                        if rx.search(line):
+                        match = rx.search(line)
+                        if match:
                             if rel not in matches:
                                 matches[rel] = {}
                                 versions[rel] = version
                                 order.append(rel)
-                            matches[rel][i] = _clip_match_line(line.rstrip(), rx)
+                            matches[rel][i] = _clip_match_line(line, match.start())
                             total += 1
                             if total >= MAX_SEARCH_HITS:
                                 incomplete = True
@@ -1108,11 +1098,11 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                             continue
                         if not (correction_plan and correction_plan.preview_regexes):
                             continue
-                        correction_match = any(
-                            preview.search(line)
-                            for preview in correction_plan.preview_regexes
-                        )
-                        if not correction_match:
+                        for preview in correction_plan.preview_regexes:
+                            correction_match = preview.search(line)
+                            if correction_match:
+                                break
+                        else:
                             continue
                         correction_total += 1
                         if rel not in correction_files_seen:
@@ -1124,7 +1114,7 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                             correction_matches[rel] = {}
                             correction_order.append(rel)
                         correction_matches[rel][i] = _clip_match_line(
-                            line.rstrip(), None
+                            line, correction_match.start()
                         )
                 except OSError:
                     incomplete = True
@@ -1501,9 +1491,10 @@ class SelfSearchTool(FunctionTool[AstrAgentContext]):
                     continue
                 hit_lines: dict[int, str] = {}
                 for i, line in enumerate(lines, 1):
-                    if not rx.search(line):
+                    match = rx.search(line)
+                    if not match:
                         continue
-                    hit_lines[i] = _clip_match_line(line.rstrip(), rx)
+                    hit_lines[i] = _clip_match_line(line, match.start())
                     total += 1
                     if total >= MAX_SEARCH_HITS:
                         hit_cap = True
@@ -1887,7 +1878,8 @@ class SelfReadTool(FunctionTool[AstrAgentContext]):
         used = 0
         output_limited = False
         for i in range(start, stop + 1):
-            piece = f"{i}: {_clip_line(lines[i - 1].rstrip())}\n"
+            text = lines[i - 1].rstrip("\r\n")
+            piece = f"{i}: {_clip_line(text)}\n"
             if i == start and len(piece) > max_chars:
                 return _ReadItem(
                     rel,
